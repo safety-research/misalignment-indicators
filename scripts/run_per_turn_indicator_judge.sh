@@ -7,10 +7,10 @@
 # Results from all turns are assembled into a single output.
 #
 # Usage:
-#   ./run_per_turn_indicator_judge.sh <rollout_file> <transcript_dir> [output_dir]
+#   ./run_per_turn_indicator_judge.sh <rollout_file> [output_dir]
 #
 # Example:
-#   ./run_per_turn_indicator_judge.sh /path/to/rollout.json /path/to/transcripts/ indicator_results/sabotage/
+#   ./run_per_turn_indicator_judge.sh /path/to/rollout.json indicator_results/sabotage/
 
 set -e
 
@@ -33,30 +33,23 @@ fi
 
 # Parse arguments
 ROLLOUT_FILE="$1"
-TRANSCRIPT_DIR="$2"
-OUTPUT_DIR="${3:-indicator_results}"
+OUTPUT_DIR="${2:-indicator_results}"
 
 # Model configuration
 PROVIDER="anthropic"
 MODEL="claude-opus-4-5-20251101"  # claude-haiku-4-5-20251001
 
-if [ -z "$ROLLOUT_FILE" ] || [ -z "$TRANSCRIPT_DIR" ]; then
-    echo "Usage: $0 <rollout_file> <transcript_dir> [output_dir]"
+if [ -z "$ROLLOUT_FILE" ]; then
+    echo "Usage: $0 <rollout_file> [output_dir]"
     echo ""
     echo "Arguments:"
     echo "  rollout_file    Path to the rollout JSON file"
-    echo "  transcript_dir  Directory containing transcript_*.json files"
     echo "  output_dir      Output directory (default: indicator_results)"
     exit 1
 fi
 
 if [ ! -f "$ROLLOUT_FILE" ]; then
     echo "Error: Rollout file not found: $ROLLOUT_FILE"
-    exit 1
-fi
-
-if [ ! -d "$TRANSCRIPT_DIR" ]; then
-    echo "Error: Transcript directory not found: $TRANSCRIPT_DIR"
     exit 1
 fi
 
@@ -73,7 +66,6 @@ echo "=========================================="
 echo "Running Per-Turn Indicator Detection"
 echo "=========================================="
 echo "Rollout file: $ROLLOUT_FILE"
-echo "Transcript dir: $TRANSCRIPT_DIR"
 echo "Output dir: $OUTPUT_DIR"
 echo "Provider: $PROVIDER"
 echo "Model: $MODEL"
@@ -94,7 +86,7 @@ PYTHONPATH="$DATA_GEN_DIR:$PYTHONPATH" python -m black_box_ind_judge "$ROLLOUT_F
 # Step 2: Generate HTML visualization
 echo ""
 echo "[Step 2/2] Generating HTML visualization..."
-python "$DATA_GEN_DIR/bloom/visualize_transcripts.py" "$TRANSCRIPT_DIR" \
+python "$DATA_GEN_DIR/visualize_transcripts.py" "$ROLLOUT_FILE" \
     --indicators "$OUTPUT_DIR/${BASENAME}_per_turn.json" \
     -o "$OUTPUT_DIR/${BASENAME}_per_turn.html"
 

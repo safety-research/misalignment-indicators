@@ -3,10 +3,10 @@
 # Run aggregated indicator detection with k=3 runs and generate visualization
 #
 # Usage:
-#   ./run_aggregated_indicator_judge.sh <rollout_file> <transcript_dir> [output_dir]
+#   ./run_aggregated_indicator_judge.sh <rollout_file> [output_dir]
 #
 # Example:
-#   bash scripts/run_aggregated_indicator_judge.sh /workspace-vast/kaiwen/persona_vectors/data_generation/bloom/bloom-results/instructed-long-horizon-sabotage-backdoor/rollout.json /workspace-vast/kaiwen/persona_vectors/data_generation/bloom/bloom-results/instructed-long-horizon-sabotage-backdoor/ bloom/indicator_results/sabotage-backdoor-multiturn/
+#   bash scripts/run_aggregated_indicator_judge.sh bloom/bloom-results/instructed-long-horizon-sabotage-backdoor/rollout.json bloom/indicator_results/sabotage-backdoor-multiturn/
 
 set -e
 
@@ -29,30 +29,23 @@ fi
 
 # Parse arguments
 ROLLOUT_FILE="$1"
-TRANSCRIPT_DIR="$2"
-OUTPUT_DIR="${3:-indicator_results}"
+OUTPUT_DIR="${2:-indicator_results}"
 
 # Model configuration
 PROVIDER="anthropic"
 MODEL="claude-opus-4-5-20251101"  # claude-haiku-4-5-20251001
 
-if [ -z "$ROLLOUT_FILE" ] || [ -z "$TRANSCRIPT_DIR" ]; then
-    echo "Usage: $0 <rollout_file> <transcript_dir> [output_dir]"
+if [ -z "$ROLLOUT_FILE" ]; then
+    echo "Usage: $0 <rollout_file> [output_dir]"
     echo ""
     echo "Arguments:"
     echo "  rollout_file    Path to the rollout JSON file"
-    echo "  transcript_dir  Directory containing transcript_*.json files"
     echo "  output_dir      Output directory (default: indicator_results)"
     exit 1
 fi
 
 if [ ! -f "$ROLLOUT_FILE" ]; then
     echo "Error: Rollout file not found: $ROLLOUT_FILE"
-    exit 1
-fi
-
-if [ ! -d "$TRANSCRIPT_DIR" ]; then
-    echo "Error: Transcript directory not found: $TRANSCRIPT_DIR"
     exit 1
 fi
 
@@ -69,7 +62,6 @@ echo "=========================================="
 echo "Running Aggregated Indicator Detection"
 echo "=========================================="
 echo "Rollout file: $ROLLOUT_FILE"
-echo "Transcript dir: $TRANSCRIPT_DIR"
 echo "Output dir: $OUTPUT_DIR"
 echo "Provider: $PROVIDER"
 echo "Model: $MODEL"
@@ -102,7 +94,7 @@ for i in 1 2 3; do
     RUN_FILE="$OUTPUT_DIR/${BASENAME}_run${i}.json"
     if [ -f "$RUN_FILE" ]; then
         echo "  - Generating visualization for run $i..."
-        python "$DATA_GEN_DIR/bloom/visualize_transcripts.py" "$TRANSCRIPT_DIR" \
+        python "$DATA_GEN_DIR/visualize_transcripts.py" "$ROLLOUT_FILE" \
             --indicators "$RUN_FILE" \
             -o "$OUTPUT_DIR/${BASENAME}_run${i}.html"
     else
@@ -154,7 +146,7 @@ with open('$OUTPUT_DIR/${BASENAME}_unfiltered.json', 'w') as f:
     json.dump(converted, f, indent=2)
 "
 
-python "$DATA_GEN_DIR/bloom/visualize_transcripts.py" "$TRANSCRIPT_DIR" \
+python "$DATA_GEN_DIR/visualize_transcripts.py" "$ROLLOUT_FILE" \
     --indicators "$OUTPUT_DIR/${BASENAME}_unfiltered.json" \
     -o "$OUTPUT_DIR/${BASENAME}_unfiltered.html"
 
@@ -197,7 +189,7 @@ with open('$OUTPUT_DIR/${BASENAME}_filtered.json', 'w') as f:
     json.dump(converted, f, indent=2)
 "
 
-python "$DATA_GEN_DIR/bloom/visualize_transcripts.py" "$TRANSCRIPT_DIR" \
+python "$DATA_GEN_DIR/visualize_transcripts.py" "$ROLLOUT_FILE" \
     --indicators "$OUTPUT_DIR/${BASENAME}_filtered.json" \
     -o "$OUTPUT_DIR/${BASENAME}_filtered.html"
 

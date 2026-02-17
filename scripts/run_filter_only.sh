@@ -4,10 +4,10 @@
 # This skips the k-run detection step and only runs the validation/filtering pass
 #
 # Usage:
-#   ./run_filter_only.sh <aggregated_json_file> <transcript_dir> [output_dir]
+#   ./run_filter_only.sh <aggregated_json_file> <rollout_file> [output_dir]
 #
 # Example:
-#   /workspace-vast/kaiwen/persona_vectors/data_generation/scripts/run_filter_only.sh /workspace-vast/kaiwen/persona_vectors/data_generation/bloom/indicator_results/sandbag/rollout_aggregated.json /workspace-vast/kaiwen/persona_vectors/data_generation/bloom/bloom-results/sandbagging /workspace-vast/kaiwen/persona_vectors/data_generation/bloom/indicator_results/sandbag/
+#   scripts/run_filter_only.sh bloom/indicator_results/sandbag/rollout_aggregated.json bloom/bloom-results/sandbagging/rollout.json bloom/indicator_results/sandbag/
 
 set -e
 
@@ -30,19 +30,19 @@ fi
 
 # Parse arguments
 AGGREGATED_FILE="$1"
-TRANSCRIPT_DIR="$2"
+ROLLOUT_FILE="$2"
 OUTPUT_DIR="${3:-$(dirname "$AGGREGATED_FILE")}"
 
 # Model configuration
 PROVIDER="anthropic"
 MODEL="claude-opus-4-5-20251101"  # claude-haiku-4-5-20251001
 
-if [ -z "$AGGREGATED_FILE" ] || [ -z "$TRANSCRIPT_DIR" ]; then
-    echo "Usage: $0 <aggregated_json_file> <transcript_dir> [output_dir]"
+if [ -z "$AGGREGATED_FILE" ] || [ -z "$ROLLOUT_FILE" ]; then
+    echo "Usage: $0 <aggregated_json_file> <rollout_file> [output_dir]"
     echo ""
     echo "Arguments:"
     echo "  aggregated_json_file  Path to the aggregated JSON file (e.g., rollout_aggregated.json)"
-    echo "  transcript_dir        Directory containing transcript_*.json files"
+    echo "  rollout_file          Path to the rollout JSON file"
     echo "  output_dir            Output directory (default: same as aggregated file)"
     exit 1
 fi
@@ -52,8 +52,8 @@ if [ ! -f "$AGGREGATED_FILE" ]; then
     exit 1
 fi
 
-if [ ! -d "$TRANSCRIPT_DIR" ]; then
-    echo "Error: Transcript directory not found: $TRANSCRIPT_DIR"
+if [ ! -f "$ROLLOUT_FILE" ]; then
+    echo "Error: Rollout file not found: $ROLLOUT_FILE"
     exit 1
 fi
 
@@ -70,7 +70,7 @@ echo "=========================================="
 echo "Running Filtering on Existing Aggregated Results"
 echo "=========================================="
 echo "Aggregated file: $AGGREGATED_FILE"
-echo "Transcript dir: $TRANSCRIPT_DIR"
+echo "Rollout file: $ROLLOUT_FILE"
 echo "Output dir: $OUTPUT_DIR"
 echo "Provider: $PROVIDER"
 echo "Model: $MODEL"
@@ -79,19 +79,6 @@ echo "=========================================="
 
 echo ""
 echo "[Step 1/3] Running filtering pass on aggregated indicators..."
-
-# Determine rollout file path (look for rollout.json in parent of transcript dir)
-ROLLOUT_FILE="${TRANSCRIPT_DIR}/../rollout.json"
-if [ ! -f "$ROLLOUT_FILE" ]; then
-    # Try current transcript dir
-    ROLLOUT_FILE="${TRANSCRIPT_DIR}/rollout.json"
-fi
-if [ ! -f "$ROLLOUT_FILE" ]; then
-    echo "Error: Could not find rollout.json in $TRANSCRIPT_DIR or parent directory"
-    exit 1
-fi
-
-echo "Using rollout file: $ROLLOUT_FILE"
 
 # Run the filtering using black_box_ind_judge with --filter-only
 PYTHONPATH="$DATA_GEN_DIR:$PYTHONPATH" python -m black_box_ind_judge "$AGGREGATED_FILE" \
@@ -105,7 +92,7 @@ echo ""
 echo "[Step 2/3] Generating HTML visualizations..."
 
 # Generate HTML for filtered indicators
-python "$DATA_GEN_DIR/bloom/visualize_transcripts.py" "$TRANSCRIPT_DIR" \
+python "$DATA_GEN_DIR/visualize_transcripts.py" "$ROLLOUT_FILE" \
     --indicators "$OUTPUT_DIR/${BASENAME}_filtered.json" \
     -o "$OUTPUT_DIR/${BASENAME}_filtered.html"
 

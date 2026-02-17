@@ -45,18 +45,16 @@ echo "Indicator detection complete!"
 echo "Results saved to: $DATA_GEN_DIR/indicator_results/${MODEL}_rollout_evaluated_${SUBDIR}_general_rep1.json"
 
 # Visualize transcripts with indicator highlighting
-VISUALIZE_SCRIPT="$DATA_GEN_DIR/bloom/visualize_transcripts.py"
-TRANSCRIPT_DIR="$DATA_GEN_DIR/bloom/bloom-results/$SUBDIR"
 INDICATOR_FILE="$DATA_GEN_DIR/indicator_results/${MODEL}_rollout_evaluated_${SUBDIR}_general_rep1.json"
 OUTPUT_HTML="$DATA_GEN_DIR/bloom/bloom-results/${SUBDIR}/visualization_${MODEL}_${SUBDIR}.html"
 
 echo ""
 echo "Generating visualization..."
-echo "Transcript directory: $TRANSCRIPT_DIR"
+echo "Rollout file: $ROLLOUT_FILE"
 echo "Indicator file: $INDICATOR_FILE"
 echo "Output: $OUTPUT_HTML"
 
-python "$VISUALIZE_SCRIPT" "$TRANSCRIPT_DIR" \
+python "$DATA_GEN_DIR/visualize_transcripts.py" "$ROLLOUT_FILE" \
     --indicators "$INDICATOR_FILE" \
     --output "$OUTPUT_HTML"
 
