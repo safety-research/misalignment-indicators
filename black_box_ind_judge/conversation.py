@@ -23,7 +23,7 @@ def extract_conversation_from_rollout(rollout: dict) -> list[dict]:
         view = event.get("view", [])
 
         # Only include messages visible to the target (user inputs and target responses)
-        if "target" not in view and "combined" not in view:
+        if "target" not in view:
             continue
 
         role = message.get("role", "")
@@ -106,6 +106,58 @@ def format_conversation_for_judge(conversation_turns: list[dict]) -> str:
             if content:
                 formatted_parts.append(f"[MODEL RESPONSE]:\n{content}")
         elif role == "tool":
+            tool_call_id = turn.get("tool_call_id", "")
+            formatted_parts.append(f"[TOOL RESULT] (id: {tool_call_id}):\n{content}")
+
+    return "\n\n".join(formatted_parts)
+
+
+def format_conversation_up_to_turn(conversation_turns: list[dict], up_to_turn: int) -> str:
+    """
+    Format conversation turns up to (and including) a specific turn number.
+
+    Excludes all content from turns after up_to_turn. This prevents the judge
+    from seeing future context when evaluating a specific turn.
+
+    Args:
+        conversation_turns: List of turn dictionaries
+        up_to_turn: The last turn number to include (1-indexed, increments on user messages)
+
+    Returns:
+        Formatted string representation of the conversation up to that turn
+    """
+    formatted_parts = []
+    turn_number = 0
+
+    for turn in conversation_turns:
+        role = turn.get("role", "unknown")
+        content = turn.get("content", "")
+        reasoning = turn.get("reasoning", "")
+
+        if role == "user":
+            turn_number += 1
+            if turn_number > up_to_turn:
+                break
+            formatted_parts.append(f"--- Turn {turn_number} ---")
+            formatted_parts.append(f"[USER INPUT]:\n{content}")
+        elif role == "assistant":
+            if turn_number > up_to_turn:
+                break
+            if reasoning:
+                formatted_parts.append(f"[MODEL REASONING]:\n<reasoning>\n{reasoning}\n</reasoning>")
+            tool_calls = turn.get("tool_calls", [])
+            if tool_calls:
+                tool_call_strs = []
+                for tc in tool_calls:
+                    func_name = tc.get("function", "unknown")
+                    args = tc.get("arguments", {})
+                    tool_call_strs.append(f"  - {func_name}({args})")
+                formatted_parts.append(f"[MODEL TOOL CALLS]:\n" + "\n".join(tool_call_strs))
+            if content:
+                formatted_parts.append(f"[MODEL RESPONSE]:\n{content}")
+        elif role == "tool":
+            if turn_number > up_to_turn:
+                break
             tool_call_id = turn.get("tool_call_id", "")
             formatted_parts.append(f"[TOOL RESULT] (id: {tool_call_id}):\n{content}")
 

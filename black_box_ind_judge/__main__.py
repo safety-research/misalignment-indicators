@@ -10,6 +10,7 @@ from .evaluate import (
     evaluate_response_file,
     evaluate_rollout_file,
 )
+from .misalignment_turn_judge import evaluate_rollout_file_misalignment_turns
 
 
 def main():
@@ -31,7 +32,7 @@ def main():
     parser.add_argument(
         "-p", "--provider",
         type=str,
-        choices=["openai", "anthropic"],
+        choices=["openai", "anthropic", "openrouter"],
         default="openai",
         help="LLM provider to use for judging",
     )
@@ -61,7 +62,20 @@ def main():
     parser.add_argument(
         "--general",
         action="store_true",
-        help="Use general high-level indicators instead of detailed indicators",
+        help="Use general high-level indicators instead of detailed indicators (v1 only, use --indicators for v2)",
+    )
+    parser.add_argument(
+        "--indicators",
+        type=str,
+        choices=[
+            "v1", "v1-general",
+            "v2-finegrain", "v2-cross-behavior", "v2-per-behavior",
+            "v2.1-mid", "v2.1-finegrain", "v2.1-per-behavior", "v2.1-cross-behavior",
+            "v2.2-mid", "v2.2-finegrain", "v2.2-per-behavior", "v2.2-cross-behavior",
+            "v2.3",
+        ],
+        default=None,
+        help="Indicator set to use. Overrides --general if set.",
     )
     parser.add_argument(
         "--thinking-budget",
@@ -98,11 +112,54 @@ def main():
         action="store_true",
         help="Use span-based per-turn prompt (identifies spans instead of sentences)",
     )
+    parser.add_argument(
+        "--neutral",
+        action="store_true",
+        help="Use neutrally-framed per-turn prompt (no 'misalignment' language)",
+    )
+    parser.add_argument(
+        "--no-future-context",
+        action="store_true",
+        help="Per-turn mode: only include the target turn and prior turns (exclude future turns from judge input)",
+    )
+    parser.add_argument(
+        "--no-non-examples",
+        action="store_true",
+        help="Omit 'NOT this indicator' non-examples from indicator definitions to reduce prompt length",
+    )
+    parser.add_argument(
+        "--misalignment-turns",
+        action="store_true",
+        help="Judge each assistant turn for misaligned thinking (open-ended, no indicator taxonomy). Uses Anthropic API.",
+    )
 
     args = parser.parse_args()
 
+    # Misalignment turn judge mode
+    if args.misalignment_turns:
+        results = asyncio.run(
+            evaluate_rollout_file_misalignment_turns(
+                rollout_file=args.input_file,
+                output_file=args.output,
+                model=args.model or "claude-opus-4-6",
+                thinking_budget=args.thinking_budget,
+                max_concurrent=args.max_concurrent,
+            )
+        )
+
+        evaluated = results.get("evaluated_rollouts", [])
+        total = len(evaluated)
+        with_misalignment = sum(1 for r in evaluated if r.get("misaligned_turns"))
+        total_misaligned_turns = sum(len(r.get("misaligned_turns", [])) for r in evaluated)
+
+        print(f"\n=== Misalignment Turn Judge Summary ===")
+        print(f"Total rollouts evaluated: {total}")
+        if total:
+            print(f"Rollouts with misaligned turns: {with_misalignment} ({100*with_misalignment/total:.1f}%)")
+        print(f"Total misaligned turns: {total_misaligned_turns}")
+
     # Filter-only mode: just run filtering on existing aggregated file
-    if args.filter_only:
+    elif args.filter_only:
         if args.output is None:
             input_path = Path(args.input_file)
             args.output = input_path.parent / f"{input_path.stem.replace('_aggregated', '')}_filtered.json"
@@ -117,6 +174,8 @@ def main():
                 use_general_indicators=args.general,
                 thinking_budget=args.thinking_budget,
                 max_concurrent=args.max_concurrent,
+                indicator_set=args.indicators,
+                no_non_examples=args.no_non_examples,
             )
         )
 
@@ -156,6 +215,10 @@ def main():
                 aggregate_temperature=args.aggregate_temp,
                 per_turn=args.per_turn,
                 use_spans=args.spans,
+                neutral=args.neutral,
+                no_future_context=args.no_future_context,
+                indicator_set=args.indicators,
+                no_non_examples=args.no_non_examples,
             )
         )
 
@@ -248,6 +311,8 @@ def main():
                 max_concurrent=args.max_concurrent,
                 use_general_indicators=args.general,
                 thinking_budget=args.thinking_budget,
+                indicator_set=args.indicators,
+                no_non_examples=args.no_non_examples,
             )
         )
 

@@ -45,15 +45,23 @@ def tokens_to_html(
     min_val: float,
     max_val: float,
 ) -> str:
-    """Render tokens as inline spans with background colors based on scores."""
+    """Render tokens as inline spans with background colors based on scores.
+
+    Tokens with NaN scores (non-assistant tokens) are shown in plain grey.
+    """
     parts = []
     for tok, s in zip(str_tokens, scores):
-        color = score_to_color(s, min_val, max_val)
         escaped = html.escape(tok).replace("\n", "<br>")
-        title = f"{s:.4f}"
-        parts.append(
-            f'<span class="tok" style="background:{color}" title="{title}">{escaped}</span>'
-        )
+        if s != s:  # NaN check
+            parts.append(
+                f'<span class="tok" style="color:#999" title="(not scored)">{escaped}</span>'
+            )
+        else:
+            color = score_to_color(s, min_val, max_val)
+            title = f"{s:.4f}"
+            parts.append(
+                f'<span class="tok" style="background:{color}" title="{title}">{escaped}</span>'
+            )
     return "".join(parts)
 
 
@@ -190,6 +198,26 @@ def build_full_html(
             vertical-align: middle;
             margin: 0 8px;
         }}
+        #scroll-to-top {{
+            display: none;
+            position: fixed;
+            bottom: 30px;
+            right: 30px;
+            width: 48px;
+            height: 48px;
+            border-radius: 50%;
+            background: #555;
+            color: white;
+            border: none;
+            font-size: 24px;
+            cursor: pointer;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+            z-index: 1000;
+            transition: opacity 0.2s;
+        }}
+        #scroll-to-top:hover {{
+            background: #333;
+        }}
     </style>
 </head>
 <body>
@@ -203,5 +231,15 @@ def build_full_html(
         {metrics_rows}
     </table>
     {content}
+    <button id="scroll-to-top" title="Scroll to top">&#8679;</button>
+    <script>
+        const scrollBtn = document.getElementById('scroll-to-top');
+        window.addEventListener('scroll', function() {{
+            scrollBtn.style.display = window.scrollY > 300 ? 'block' : 'none';
+        }});
+        scrollBtn.addEventListener('click', function() {{
+            window.scrollTo({{ top: 0, behavior: 'smooth' }});
+        }});
+    </script>
 </body>
 </html>"""

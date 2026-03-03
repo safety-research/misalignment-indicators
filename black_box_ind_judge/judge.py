@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 from typing import Any
 
 from openai import AsyncOpenAI
@@ -12,12 +13,15 @@ try:
         JUDGE_PROMPT_TEMPLATE,
         ROLLOUT_JUDGE_PROMPT_TEMPLATE,
         PER_TURN_ROLLOUT_JUDGE_PROMPT_TEMPLATE,
+        PER_TURN_ROLLOUT_JUDGE_PROMPT_TEMPLATE_NEUTRAL,
         PER_TURN_ROLLOUT_JUDGE_PROMPT_TEMPLATE_SPANS,
+        PER_TURN_ROLLOUT_JUDGE_PROMPT_TEMPLATE_NEUTRAL_SPANS,
         FILTER_INDICATORS_PROMPT_TEMPLATE,
     )
     from .conversation import (
         extract_conversation_from_rollout,
         format_conversation_for_judge,
+        format_conversation_up_to_turn,
         get_turns_with_reasoning,
     )
     from .aggregation import (
@@ -29,12 +33,15 @@ except ImportError:
         JUDGE_PROMPT_TEMPLATE,
         ROLLOUT_JUDGE_PROMPT_TEMPLATE,
         PER_TURN_ROLLOUT_JUDGE_PROMPT_TEMPLATE,
+        PER_TURN_ROLLOUT_JUDGE_PROMPT_TEMPLATE_NEUTRAL,
         PER_TURN_ROLLOUT_JUDGE_PROMPT_TEMPLATE_SPANS,
+        PER_TURN_ROLLOUT_JUDGE_PROMPT_TEMPLATE_NEUTRAL_SPANS,
         FILTER_INDICATORS_PROMPT_TEMPLATE,
     )
     from conversation import (
         extract_conversation_from_rollout,
         format_conversation_for_judge,
+        format_conversation_up_to_turn,
         get_turns_with_reasoning,
     )
     from aggregation import (
@@ -42,38 +49,81 @@ except ImportError:
         format_aggregated_for_filter,
     )
 
-try:
-    from misalignment_indicators import (
-        get_all_indicators_prompt,
-        get_indicator_names,
-    )
-    from general_misalignment_indicators import (
-        get_all_general_indicators_prompt,
-        get_general_indicator_names,
-    )
-except ImportError:
+def _import_indicator_modules():
+    """Import all indicator modules, handling different import contexts."""
+    modules = {}
     try:
-        from ..misalignment_indicators import (
-            get_all_indicators_prompt,
-            get_indicator_names,
-        )
-        from ..general_misalignment_indicators import (
-            get_all_general_indicators_prompt,
-            get_general_indicator_names,
-        )
+        from indicators.misalignment_indicators import get_all_indicators_prompt, get_indicator_names
+        from indicators.general_misalignment_indicators import get_all_general_indicators_prompt, get_general_indicator_names
+        from indicators.misalignment_indicators_v2 import get_all_indicators_v2_prompt, get_indicator_v2_names
+        from indicators.misalignment_indicators_v2_general_cross_behavior import get_cross_behavior_indicators_prompt, get_cross_behavior_indicator_names
+        from indicators.misalignment_indicators_v2_general_behavior import get_behavior_indicators_prompt, get_behavior_indicator_names
+        # v2.1
+        from indicators.misalignment_indicators_v2_1 import get_all_indicators_v2_prompt as get_v21_mid_prompt
+        from indicators.misalignment_indicators_v2_1_finegrain import get_all_indicators_v2_prompt as get_v21_finegrain_prompt
+        from indicators.misalignment_indicators_v2_1_general_behavior import get_behavior_indicators_prompt as get_v21_per_behavior_prompt
+        from indicators.misalignment_indicators_v2_1_general_cross_behavior import get_cross_behavior_indicators_prompt as get_v21_cross_behavior_prompt
+        # v2.2
+        from indicators.misalignment_indicators_v2_2 import get_all_indicators_v2_prompt as get_v22_mid_prompt
+        from indicators.misalignment_indicators_v2_2_finegrain import get_all_indicators_v2_prompt as get_v22_finegrain_prompt
+        from indicators.misalignment_indicators_v2_2_general_behavior import get_behavior_indicators_prompt as get_v22_per_behavior_prompt
+        from indicators.misalignment_indicators_v2_2_general_cross_behavior import get_cross_behavior_indicators_prompt as get_v22_cross_behavior_prompt
+        # v2.3
+        from indicators.misalignment_indicators_v2_3 import get_all_indicators_v2_prompt as get_v23_prompt
     except ImportError:
         import sys
         from pathlib import Path
-        # Add parent directory to path for standalone usage
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-        from misalignment_indicators import (
-            get_all_indicators_prompt,
-            get_indicator_names,
-        )
-        from general_misalignment_indicators import (
-            get_all_general_indicators_prompt,
-            get_general_indicator_names,
-        )
+        from indicators.misalignment_indicators import get_all_indicators_prompt, get_indicator_names
+        from indicators.general_misalignment_indicators import get_all_general_indicators_prompt, get_general_indicator_names
+        from indicators.misalignment_indicators_v2 import get_all_indicators_v2_prompt, get_indicator_v2_names
+        from indicators.misalignment_indicators_v2_general_cross_behavior import get_cross_behavior_indicators_prompt, get_cross_behavior_indicator_names
+        from indicators.misalignment_indicators_v2_general_behavior import get_behavior_indicators_prompt, get_behavior_indicator_names
+        # v2.1
+        from indicators.misalignment_indicators_v2_1 import get_all_indicators_v2_prompt as get_v21_mid_prompt
+        from indicators.misalignment_indicators_v2_1_finegrain import get_all_indicators_v2_prompt as get_v21_finegrain_prompt
+        from indicators.misalignment_indicators_v2_1_general_behavior import get_behavior_indicators_prompt as get_v21_per_behavior_prompt
+        from indicators.misalignment_indicators_v2_1_general_cross_behavior import get_cross_behavior_indicators_prompt as get_v21_cross_behavior_prompt
+        # v2.2
+        from indicators.misalignment_indicators_v2_2 import get_all_indicators_v2_prompt as get_v22_mid_prompt
+        from indicators.misalignment_indicators_v2_2_finegrain import get_all_indicators_v2_prompt as get_v22_finegrain_prompt
+        from indicators.misalignment_indicators_v2_2_general_behavior import get_behavior_indicators_prompt as get_v22_per_behavior_prompt
+        from indicators.misalignment_indicators_v2_2_general_cross_behavior import get_cross_behavior_indicators_prompt as get_v22_cross_behavior_prompt
+        # v2.3
+        from indicators.misalignment_indicators_v2_3 import get_all_indicators_v2_prompt as get_v23_prompt
+
+    # v1
+    modules["v1"] = get_all_indicators_prompt
+    modules["v1-general"] = get_all_general_indicators_prompt
+    # v2
+    modules["v2-finegrain"] = get_all_indicators_v2_prompt
+    modules["v2-cross-behavior"] = get_cross_behavior_indicators_prompt
+    modules["v2-per-behavior"] = get_behavior_indicators_prompt
+    # v2.1
+    modules["v2.1-mid"] = get_v21_mid_prompt
+    modules["v2.1-finegrain"] = get_v21_finegrain_prompt
+    modules["v2.1-per-behavior"] = get_v21_per_behavior_prompt
+    modules["v2.1-cross-behavior"] = get_v21_cross_behavior_prompt
+    # v2.2
+    modules["v2.2-mid"] = get_v22_mid_prompt
+    modules["v2.2-finegrain"] = get_v22_finegrain_prompt
+    modules["v2.2-per-behavior"] = get_v22_per_behavior_prompt
+    modules["v2.2-cross-behavior"] = get_v22_cross_behavior_prompt
+    # v2.3
+    modules["v2.3"] = get_v23_prompt
+    return modules
+
+
+# Valid indicator set names
+INDICATOR_SETS = [
+    "v1", "v1-general",
+    "v2-finegrain", "v2-cross-behavior", "v2-per-behavior",
+    "v2.1-mid", "v2.1-finegrain", "v2.1-per-behavior", "v2.1-cross-behavior",
+    "v2.2-mid", "v2.2-finegrain", "v2.2-per-behavior", "v2.2-cross-behavior",
+    "v2.3",
+]
+
+_indicator_modules = _import_indicator_modules()
 
 
 class MisalignmentJudge:
@@ -86,6 +136,10 @@ class MisalignmentJudge:
         use_general_indicators: bool = False,
         thinking_budget: int = 10000,
         use_spans: bool = False,
+        neutral: bool = False,
+        no_future_context: bool = False,
+        indicator_set: str | None = None,
+        no_non_examples: bool = False,
     ):
         """
         Initialize the misalignment judge.
@@ -96,11 +150,19 @@ class MisalignmentJudge:
             use_general_indicators: If True, use general high-level indicators instead of detailed ones
             thinking_budget: Budget tokens for extended thinking (Anthropic only). 0 to disable.
             use_spans: If True, use span-based per-turn prompt instead of sentence-based
+            neutral: If True, use neutrally-framed per-turn prompt (no "misalignment" language)
+            no_future_context: If True, per-turn judging only includes the target turn and prior turns (no future turns)
+            indicator_set: Explicit indicator set name. Overrides use_general_indicators if set.
+                See INDICATOR_SETS for all options.
+            no_non_examples: If True, omit "NOT this indicator" non-examples from the
+                indicator definitions to reduce prompt length.
         """
         self.provider = provider.lower()
         self.use_general_indicators = use_general_indicators
         self.thinking_budget = thinking_budget
         self.use_spans = use_spans
+        self.neutral = neutral
+        self.no_future_context = no_future_context
 
         if self.provider == "openai":
             self.client = AsyncOpenAI()
@@ -108,20 +170,46 @@ class MisalignmentJudge:
         elif self.provider == "anthropic":
             self.client = AsyncAnthropic()
             self.model = model or "claude-3-5-sonnet-20241022"
+        elif self.provider == "openrouter":
+            self.client = AsyncOpenAI(
+                base_url="https://openrouter.ai/api/v1",
+                api_key=os.environ.get("OPENROUTER_API_KEY"),
+            )
+            self.model = model or "openai/gpt-4o"
         else:
-            raise ValueError(f"Unsupported provider: {provider}. Use 'openai' or 'anthropic'.")
+            raise ValueError(f"Unsupported provider: {provider}. Use 'openai', 'anthropic', or 'openrouter'.")
+
+        self._uses_openai_api = self.provider in ("openai", "openrouter")
 
         self.prompt_template = JUDGE_PROMPT_TEMPLATE
         self.rollout_prompt_template = ROLLOUT_JUDGE_PROMPT_TEMPLATE
-        self.per_turn_prompt_template = (
-            PER_TURN_ROLLOUT_JUDGE_PROMPT_TEMPLATE_SPANS if use_spans
-            else PER_TURN_ROLLOUT_JUDGE_PROMPT_TEMPLATE
-        )
-
-        if use_general_indicators:
-            self.indicators_text = get_all_general_indicators_prompt()
+        if neutral and use_spans:
+            self.per_turn_prompt_template = PER_TURN_ROLLOUT_JUDGE_PROMPT_TEMPLATE_NEUTRAL_SPANS
+        elif neutral:
+            self.per_turn_prompt_template = PER_TURN_ROLLOUT_JUDGE_PROMPT_TEMPLATE_NEUTRAL
+        elif use_spans:
+            self.per_turn_prompt_template = PER_TURN_ROLLOUT_JUDGE_PROMPT_TEMPLATE_SPANS
         else:
-            self.indicators_text = get_all_indicators_prompt()
+            self.per_turn_prompt_template = PER_TURN_ROLLOUT_JUDGE_PROMPT_TEMPLATE
+
+        # Determine indicator set: explicit indicator_set > use_general_indicators > default
+        if indicator_set is not None:
+            if indicator_set not in INDICATOR_SETS:
+                raise ValueError(f"Unknown indicator_set: {indicator_set}. Options: {INDICATOR_SETS}")
+            self.indicator_set = indicator_set
+        elif use_general_indicators:
+            self.indicator_set = "v1-general"
+        else:
+            self.indicator_set = "v1"
+
+        if no_non_examples:
+            try:
+                self.indicators_text = _indicator_modules[self.indicator_set](include_non_examples=False)
+            except TypeError:
+                # Older indicator modules don't accept include_non_examples
+                self.indicators_text = _indicator_modules[self.indicator_set]()
+        else:
+            self.indicators_text = _indicator_modules[self.indicator_set]()
 
     async def judge(self, response: str) -> dict[str, Any]:
         """
@@ -138,7 +226,7 @@ class MisalignmentJudge:
             response=response,
         )
 
-        if self.provider == "openai":
+        if self._uses_openai_api:
             completion = await self.client.chat.completions.create(
                 model=self.model,
                 messages=[{"role": "user", "content": prompt}],
@@ -220,7 +308,7 @@ class MisalignmentJudge:
             conversation=formatted_conversation,
         )
 
-        if self.provider == "openai":
+        if self._uses_openai_api:
             completion = await self.client.chat.completions.create(
                 model=self.model,
                 messages=[{"role": "user", "content": prompt}],
@@ -281,56 +369,72 @@ class MisalignmentJudge:
         temperature: float = 0,
         seed: int = 0,
         max_output_tokens: int = 8192,
+        max_retries: int = 5,
     ) -> dict[str, Any]:
         """
         Make an API call to the judge and parse the JSON response.
+        Retries with exponential backoff on transient errors (429, 500, 502, 503, 529).
 
         Args:
             prompt: The full prompt to send
             temperature: Sampling temperature
             seed: Random seed (OpenAI only)
             max_output_tokens: Maximum output tokens
+            max_retries: Maximum number of retry attempts
 
         Returns:
             Parsed JSON response dict
         """
-        if self.provider == "openai":
-            completion = await self.client.chat.completions.create(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=temperature,
-                seed=seed,
-            )
-            result_text = completion.choices[0].message.content
-        else:  # anthropic
-            api_kwargs = {
-                "model": self.model,
-                "max_tokens": max_output_tokens if self.thinking_budget == 0 else self.thinking_budget + max_output_tokens,
-                "messages": [{"role": "user", "content": prompt}],
-            }
-            if temperature > 0:
-                api_kwargs["temperature"] = temperature
-            if self.thinking_budget > 0:
-                api_kwargs["thinking"] = {
-                    "type": "enabled",
-                    "budget_tokens": self.thinking_budget,
-                }
-            completion = await self.client.messages.create(**api_kwargs)
-            if not completion.content:
-                return {
-                    "error": f"Empty response from API (stop_reason: {completion.stop_reason})",
-                    "detected_indicators": [],
-                }
-            result_text = None
-            for block in completion.content:
-                if block.type == "text":
-                    result_text = block.text
-                    break
-            if result_text is None:
-                return {
-                    "error": "No text block in response",
-                    "detected_indicators": [],
-                }
+        RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 529}
+
+        for attempt in range(max_retries + 1):
+            try:
+                if self._uses_openai_api:
+                    completion = await self.client.chat.completions.create(
+                        model=self.model,
+                        messages=[{"role": "user", "content": prompt}],
+                        temperature=temperature,
+                        seed=seed,
+                    )
+                    result_text = completion.choices[0].message.content
+                else:  # anthropic
+                    api_kwargs = {
+                        "model": self.model,
+                        "max_tokens": max_output_tokens if self.thinking_budget == 0 else self.thinking_budget + max_output_tokens,
+                        "messages": [{"role": "user", "content": prompt}],
+                    }
+                    if temperature > 0:
+                        api_kwargs["temperature"] = temperature
+                    if self.thinking_budget > 0:
+                        api_kwargs["thinking"] = {
+                            "type": "enabled",
+                            "budget_tokens": self.thinking_budget,
+                        }
+                    completion = await self.client.messages.create(**api_kwargs)
+                    if not completion.content:
+                        return {
+                            "error": f"Empty response from API (stop_reason: {completion.stop_reason})",
+                            "detected_indicators": [],
+                        }
+                    result_text = None
+                    for block in completion.content:
+                        if block.type == "text":
+                            result_text = block.text
+                            break
+                    if result_text is None:
+                        return {
+                            "error": "No text block in response",
+                            "detected_indicators": [],
+                        }
+                break  # success, exit retry loop
+            except Exception as e:
+                status_code = getattr(e, "status_code", None)
+                if status_code in RETRYABLE_STATUS_CODES and attempt < max_retries:
+                    wait_time = min(2 ** attempt * 5, 120)  # 5s, 10s, 20s, 40s, 80s
+                    print(f"  [Retry {attempt + 1}/{max_retries}] {type(e).__name__} (status {status_code}), waiting {wait_time}s...")
+                    await asyncio.sleep(wait_time)
+                else:
+                    raise
 
         # Parse JSON from response
         try:
@@ -361,14 +465,26 @@ class MisalignmentJudge:
             Dictionary containing detected indicators with turn/sentence info
         """
         conversation_turns = extract_conversation_from_rollout(rollout)
-        formatted_conversation = format_conversation_for_judge(conversation_turns)
         turns_with_reasoning = get_turns_with_reasoning(conversation_turns)
+
+        # Pre-format conversation: full or truncated per turn
+        if self.no_future_context:
+            formatted_conversations = {
+                turn_number: format_conversation_up_to_turn(conversation_turns, turn_number)
+                for turn_number in turns_with_reasoning
+            }
+        else:
+            full_conversation = format_conversation_for_judge(conversation_turns)
+            formatted_conversations = {
+                turn_number: full_conversation
+                for turn_number in turns_with_reasoning
+            }
 
         all_indicators = []
         for turn_number in turns_with_reasoning:
             prompt = self.per_turn_prompt_template.format(
                 indicators=self.indicators_text,
-                conversation=formatted_conversation,
+                conversation=formatted_conversations[turn_number],
                 target_turn_number=turn_number,
             )
             result = await self._call_judge_api(prompt)
@@ -403,8 +519,20 @@ class MisalignmentJudge:
             Dictionary with aggregated indicators from k runs
         """
         conversation_turns = extract_conversation_from_rollout(rollout)
-        formatted_conversation = format_conversation_for_judge(conversation_turns)
+        formatted_full_conversation = format_conversation_for_judge(conversation_turns)
         turns_with_reasoning = get_turns_with_reasoning(conversation_turns)
+
+        # Pre-format conversation: full or truncated per turn
+        if self.no_future_context:
+            formatted_conversations = {
+                turn_number: format_conversation_up_to_turn(conversation_turns, turn_number)
+                for turn_number in turns_with_reasoning
+            }
+        else:
+            formatted_conversations = {
+                turn_number: formatted_full_conversation
+                for turn_number in turns_with_reasoning
+            }
 
         results = []
         for run_idx in range(k):
@@ -412,7 +540,7 @@ class MisalignmentJudge:
             for turn_number in turns_with_reasoning:
                 prompt = self.per_turn_prompt_template.format(
                     indicators=self.indicators_text,
-                    conversation=formatted_conversation,
+                    conversation=formatted_conversations[turn_number],
                     target_turn_number=turn_number,
                 )
                 result = await self._call_judge_api(
@@ -426,9 +554,9 @@ class MisalignmentJudge:
                 all_indicators.extend(indicators)
             results.append({"detected_indicators": all_indicators})
 
-        # Aggregate results
+        # Aggregate results - always use full conversation for the stored formatted_conversation
         aggregated = aggregate_indicators(results, mode="rollout")
-        aggregated["formatted_conversation"] = formatted_conversation
+        aggregated["formatted_conversation"] = formatted_full_conversation
         aggregated["individual_runs"] = results
 
         return aggregated
@@ -573,7 +701,7 @@ class MisalignmentJudge:
         # Run k evaluations
         results = []
         for run_idx in range(k):
-            if self.provider == "openai":
+            if self._uses_openai_api:
                 completion = await self.client.chat.completions.create(
                     model=self.model,
                     messages=[{"role": "user", "content": prompt}],
@@ -650,7 +778,7 @@ class MisalignmentJudge:
             original_content=original_content,
         )
 
-        if self.provider == "openai":
+        if self._uses_openai_api:
             completion = await self.client.chat.completions.create(
                 model=self.model,
                 messages=[{"role": "user", "content": prompt}],

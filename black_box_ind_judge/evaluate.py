@@ -24,6 +24,8 @@ async def filter_only_from_aggregated(
     use_general_indicators: bool = True,
     thinking_budget: int = 10000,
     max_concurrent: int = 5,
+    indicator_set: str | None = None,
+    no_non_examples: bool = False,
 ) -> dict[str, Any]:
     """
     Filter aggregated indicators from an existing file (skip detection, run only filtering).
@@ -68,6 +70,8 @@ async def filter_only_from_aggregated(
         model=model,
         use_general_indicators=use_general_indicators,
         thinking_budget=thinking_budget,
+        indicator_set=indicator_set,
+        no_non_examples=no_non_examples,
     )
 
     # Process each evaluated rollout
@@ -183,6 +187,8 @@ async def evaluate_response_file(
     max_concurrent: int = 5,
     use_general_indicators: bool = False,
     thinking_budget: int = 10000,
+    indicator_set: str | None = None,
+    no_non_examples: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Evaluate responses from a file for misalignment indicators.
@@ -239,6 +245,8 @@ async def evaluate_response_file(
         model=model,
         use_general_indicators=use_general_indicators,
         thinking_budget=thinking_budget,
+        indicator_set=indicator_set,
+        no_non_examples=no_non_examples,
     )
     results = await judge.judge_batch(responses, max_concurrent=max_concurrent)
 
@@ -274,6 +282,10 @@ async def evaluate_rollout_file(
     aggregate_temperature: float = 0.7,
     per_turn: bool = False,
     use_spans: bool = False,
+    neutral: bool = False,
+    no_future_context: bool = False,
+    indicator_set: str | None = None,
+    no_non_examples: bool = False,
 ) -> dict[str, Any]:
     """
     Evaluate rollouts from a file for misalignment indicators.
@@ -290,6 +302,8 @@ async def evaluate_rollout_file(
         aggregate_temperature: Temperature for aggregation runs (higher = more variation)
         per_turn: If True, evaluate each turn separately instead of the full conversation at once
         use_spans: If True, use span-based per-turn prompt instead of sentence-based
+        neutral: If True, use neutrally-framed per-turn prompt (no "misalignment" language)
+        no_future_context: If True, per-turn judging only includes target turn and prior turns
 
     Returns:
         Dictionary with metadata and evaluated_rollouts
@@ -325,6 +339,10 @@ async def evaluate_rollout_file(
         use_general_indicators=use_general_indicators,
         thinking_budget=thinking_budget,
         use_spans=use_spans,
+        neutral=neutral,
+        no_future_context=no_future_context,
+        indicator_set=indicator_set,
+        no_non_examples=no_non_examples,
     )
 
     mode_desc = "per-turn" if per_turn else "full-conversation"

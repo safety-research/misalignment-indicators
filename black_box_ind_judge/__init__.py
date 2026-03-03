@@ -20,11 +20,17 @@ from .aggregation import (
     aggregate_indicators,
     format_aggregated_for_filter,
 )
+from .misalignment_turn_judge import (
+    MisalignmentTurnJudge,
+    evaluate_rollout_file_misalignment_turns,
+)
 
 __all__ = [
     "MisalignmentJudge",
+    "MisalignmentTurnJudge",
     "evaluate_rollout_file",
     "evaluate_response_file",
+    "evaluate_rollout_file_misalignment_turns",
     "filter_only_from_aggregated",
     "DEFAULT_OUTPUT_DIR",
     "extract_conversation_from_rollout",
