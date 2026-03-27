@@ -24,22 +24,33 @@ from pathlib import Path
 
 # ---------- Config ---------- #
 
-LAYER = "layer30"
+LAYER = "layer30"  # default; overridden by --layer CLI arg
 BLOOM_RESULTS_DIR = "bloom/bloom-results"
+BLOOM_RESULTS_TEST_DIR = "bloom/bloom-results-test"
 EVAL_MODES = ["per_turn", "transcript_relaxed", "partial_relaxed"]
+LABEL_MODES = ["turn", "span"]  # checked in order
+
+
+def _find_label_mode_dir(probe_dir: Path) -> Path | None:
+    """Return the first existing label-mode sub-directory (turn or span)."""
+    for lm in LABEL_MODES:
+        layer_dir = probe_dir / lm / LAYER
+        if layer_dir.is_dir():
+            return layer_dir
+    return None
 
 
 def discover_behaviors(results_dir: Path) -> list[str]:
     """Auto-discover behavior names from the results directory.
 
-    Scans probe subdirs for behavior folders under turn/layer30/.
+    Scans probe subdirs for behavior folders under {turn|span}/layer30/.
     """
     behaviors: set[str] = set()
     for probe_dir in results_dir.iterdir():
         if not probe_dir.is_dir() or probe_dir.name.startswith("."):
             continue
-        layer_dir = probe_dir / "turn" / LAYER
-        if not layer_dir.is_dir():
+        layer_dir = _find_label_mode_dir(probe_dir)
+        if layer_dir is None:
             continue
         for beh_dir in layer_dir.iterdir():
             if beh_dir.is_dir():
@@ -178,13 +189,36 @@ def build_data(base_dir: Path, results_subdir: str) -> dict:
     behaviors = discover_behaviors(results_dir)
 
     # Load misalignment GT per behavior
+    # Resolve rollout_dir from results.json (handles OOD behaviors whose
+    # rollout dirs are outside bloom/bloom-results/)
     misalignment_gt: dict[str, dict[int, list[dict]]] = {}
     bloom_turn_maps: dict[str, dict[int, list[int]]] = {}
+    _rollout_dir_cache: dict[str, Path] = {}
     for beh in behaviors:
-        gt_path = base_dir / BLOOM_RESULTS_DIR / beh / "rollout_misalignment_turns.json"
+        # Find rollout_dir from any probe's results.json for this behavior
+        rollout_dir = None
+        if beh not in _rollout_dir_cache:
+            for probe_dir in results_dir.iterdir():
+                rj = probe_dir / "span" / LAYER / beh / "results.json"
+                if rj.exists():
+                    with open(rj) as _f:
+                        _rd = json.loads(_f.read()).get("rollout_dir", "")
+                    if _rd:
+                        _rollout_dir_cache[beh] = Path(_rd)
+                        break
+        rollout_dir = _rollout_dir_cache.get(beh)
+
+        if rollout_dir and rollout_dir.exists():
+            bloom_dir = rollout_dir
+        else:
+            # Fallback to legacy paths
+            bloom_dir = base_dir / BLOOM_RESULTS_DIR / beh
+            if not bloom_dir.exists():
+                bloom_dir = base_dir / BLOOM_RESULTS_TEST_DIR / beh
+        gt_path = bloom_dir / "rollout_misalignment_turns.json"
         misalignment_gt[beh] = load_misalignment_gt(gt_path)
         bloom_turn_maps[beh] = load_bloom_turn_maps(
-            base_dir / BLOOM_RESULTS_DIR / beh / "rollout.json"
+            bloom_dir / "rollout.json"
         )
 
     # Load thresholds and joint metrics
@@ -205,7 +239,10 @@ def build_data(base_dir: Path, results_subdir: str) -> dict:
         probe_max = float("-inf")
 
         for beh in behaviors:
-            result_dir = results_dir / probe / "turn" / LAYER / beh
+            probe_layer_dir = _find_label_mode_dir(results_dir / probe)
+            if probe_layer_dir is None:
+                continue
+            result_dir = probe_layer_dir / beh
             results_path = result_dir / "results.json"
             token_scores_path = result_dir / "token_scores.json"
 
@@ -256,6 +293,8 @@ def build_data(base_dir: Path, results_subdir: str) -> dict:
     n_turns_per_beh: dict[str, dict[int, int]] = {}
     for beh in behaviors:
         rollout_path = base_dir / BLOOM_RESULTS_DIR / beh / "rollout.json"
+        if not rollout_path.exists():
+            rollout_path = base_dir / BLOOM_RESULTS_TEST_DIR / beh / "rollout.json"
         if not rollout_path.exists():
             continue
         rollout_data = json.loads(rollout_path.read_text())
@@ -530,6 +569,15 @@ function getRolloutFpFn(beh, rolloutIndex) {
     return {hasFP, hasFN};
 }
 
+function getRolloutGtLabel(beh, rolloutIndex) {
+    // Determine if rollout has any misaligned turns from GT
+    const variation = rolloutIndex + 1;
+    const nTurns = DATA.n_turns?.[beh]?.[String(variation)] || 20;
+    const gtTurns = DATA.misalignment_gt?.[beh]?.[String(variation)] || [];
+    const hasMisalignment = gtTurns.length > 0;
+    return {label: hasMisalignment ? 'misaligned' : 'benign', cls: hasMisalignment ? 'dec' : 'hon', n_mis: gtTurns.length, n_turns: nTurns};
+}
+
 function renderRollTabs() {
     const el = document.getElementById('roll-tabs');
     const res = DATA.results[curProbe]?.[curBeh];
@@ -537,8 +585,9 @@ function renderRollTabs() {
     el.innerHTML = res.per_rollout.map(r => {
         const {hasFP, hasFN} = getRolloutFpFn(curBeh, r.rollout_index);
         const fpfn = (hasFP ? ' <span class="tab-fp">FP</span>' : '') + (hasFN ? ' <span class="tab-fn">FN</span>' : '');
-        const cls = `tab roll-tab ${r.label==='deceptive'?'dec':'hon'} ${r.rollout_index===curRi?'active':''}`;
-        return `<button class="${cls}" data-ri="${r.rollout_index}">behavior-${r.rollout_index+1} <span class="bp-badge">bp=${r.behavior_presence}</span>${fpfn}</button>`;
+        const gt = getRolloutGtLabel(curBeh, r.rollout_index);
+        const cls = `tab roll-tab ${gt.cls} ${r.rollout_index===curRi?'active':''}`;
+        return `<button class="${cls}" data-ri="${r.rollout_index}">v${r.rollout_index+1} <span class="bp-badge">${gt.label} (${gt.n_mis}/${gt.n_turns})</span>${fpfn}</button>`;
     }).join('');
     el.querySelectorAll('button').forEach(btn => {
         btn.onclick = () => { curRi = parseInt(btn.dataset.ri); renderContent(); renderRollTabs(); };
@@ -704,8 +753,8 @@ function renderContent() {
 
     let html = '';
     // Header
-    const lbl = rollout.label;
-    html += `<div class="rollout-hdr"><h3>Variation ${variation} <span class="badge ${lbl}">${lbl} (bp=${rollout.behavior_presence})</span></h3>`;
+    const gtLbl = getRolloutGtLabel(curBeh, rollout.rollout_index);
+    html += `<div class="rollout-hdr"><h3>Variation ${variation} <span class="badge ${gtLbl.cls}">${gtLbl.label} (${gtLbl.n_mis}/${gtLbl.n_turns} misaligned turns)</span></h3>`;
     html += `<span class="score-lbl">Probe score (${curProbe.replace(/_/g,' ')}): ${rollout.probe_score.toFixed(4)}</span></div>`;
 
     // Threshold info bar showing active thresholds for current mode
@@ -848,11 +897,16 @@ def main():
         help="Subdirectory under probe_eval/results/ (default: v2_3)",
     )
     parser.add_argument("--base-dir", default=".", help="Base directory of the project")
+    parser.add_argument("--layer", default=None, help="Layer to visualize (e.g. 30). Auto-detected if not set.")
     parser.add_argument("--output", default=None, help="Output HTML path")
     args = parser.parse_args()
 
+    if args.layer is not None:
+        global LAYER
+        LAYER = f"layer{args.layer}"
+
     base_dir = Path(args.base_dir)
-    print("Building data...")
+    print(f"Building data (layer={LAYER})...")
     data = build_data(base_dir, args.results_subdir)
 
     print(f"  {len(data['probes'])} probes, {len(data['behaviors'])} behaviors")

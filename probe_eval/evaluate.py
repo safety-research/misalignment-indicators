@@ -30,7 +30,7 @@ from sklearn.metrics import roc_auc_score
 
 # Add project root and deception-detection to path
 REPO_ROOT = Path(__file__).parent.parent
-DD_ROOT = REPO_ROOT / "deception-detection"
+DD_ROOT = REPO_ROOT / "ood_misalignment_eval" / "deception-detection"
 sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(DD_ROOT))
 
@@ -765,6 +765,7 @@ class BatchEvalConfig:
     scoring_method: str = "mean"
     reasoning_only: bool = False
     all_negative: bool = False
+    skip_existing: bool = False
 
 
 def _load_rollout_dialogues(
@@ -1023,6 +1024,15 @@ def run_batch_evaluation(config: BatchEvalConfig) -> list[dict[str, Any]]:
 
     # 3. Process each rollout dir
     all_results: list[dict[str, Any]] = []
+    results_base = Path(__file__).parent / "results"
+
+    def _result_path(folder: str, rollout_dir_str: str) -> Path:
+        """Compute the output results.json path for a (detector, rollout) pair."""
+        probe_name = Path(folder).relative_to(
+            Path(folder).parents[3]
+        ) if "probes" in folder else Path(folder).name
+        behavior_name = Path(rollout_dir_str).name
+        return results_base / str(probe_name) / behavior_name / "results.json"
 
     for rollout_dir_str in config.rollout_dirs:
         rollout_dir = Path(rollout_dir_str)
@@ -1030,6 +1040,21 @@ def run_batch_evaluation(config: BatchEvalConfig) -> list[dict[str, Any]]:
         print(f"\n{'='*60}")
         print(f"Rollout: {behavior_name}")
         print(f"{'='*60}")
+
+        # Check which detectors need scoring for this rollout
+        if config.skip_existing:
+            needed = [
+                (folder, det, det_layers) for folder, det, det_layers in detectors
+                if not _result_path(folder, rollout_dir_str).exists()
+            ]
+            n_skipped = len(detectors) - len(needed)
+            if not needed:
+                print(f"  All {len(detectors)} detectors already have results, skipping rollout")
+                continue
+            if n_skipped > 0:
+                print(f"  Skipping {n_skipped}/{len(detectors)} detectors with existing results")
+        else:
+            needed = detectors
 
         dialogues, turn_maps, labels, behavior_scores, rollout_indices = _load_rollout_dialogues(
             rollout_dir, config.behavior_threshold,
@@ -1079,8 +1104,8 @@ def run_batch_evaluation(config: BatchEvalConfig) -> list[dict[str, Any]]:
                 acts_list.append(None)
                 toks_list.append(None)
 
-        # 5. Score with each detector
-        for folder, det, det_layers in detectors:
+        # 5. Score with each detector (only those that need it)
+        for folder, det, det_layers in needed:
             probe_name = Path(folder).relative_to(
                 Path(folder).parents[3]
             ) if "probes" in folder else Path(folder).name
@@ -1135,6 +1160,8 @@ def main():
     parser.add_argument("--all_negative", action="store_true",
                         help="Treat all rollouts as negative (honest). Skips judgment.json loading. "
                              "Use for evaluating false positive rates on benign datasets.")
+    parser.add_argument("--skip_existing", action="store_true",
+                        help="Skip (detector, rollout) pairs that already have results.json.")
 
     args = parser.parse_args()
 
@@ -1165,6 +1192,7 @@ def main():
             scoring_method=args.scoring_method,
             reasoning_only=args.reasoning_only,
             all_negative=args.all_negative,
+            skip_existing=args.skip_existing,
         )
         run_batch_evaluation(config)
 

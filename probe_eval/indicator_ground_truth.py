@@ -15,120 +15,90 @@ Usage:
 """
 
 import json
-import math
-import re
 from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
-from sklearn.metrics import average_precision_score, roc_auc_score
 
-REPO_ROOT = Path(__file__).parent.parent
-RESULTS_DIR = Path(__file__).parent / "results"
-INDICATOR_ROOT = REPO_ROOT / "bloom" / "indicator_results"
+# --- Shared modules ---
+from probe_eval.common import (
+    BEHAVIOR_PROBES,
+    BEHAVIOR_TO_INDICATOR_PATH,
+    BEHAVIOR_TO_INDICATOR_PATH_BEHAVIOR,
+    BEHAVIOR_TO_INDICATOR_PATH_V2_3,
+    INDICATOR_ROOT,
+    INDICATOR_TO_PROBE,
+    NON_INDICATOR_CONCEPTS,
+    PROBE_TO_INDICATOR,
+    RESULTS_DIR,
+    add_behavior_filter_args,
+    filter_behaviors,
+    get_concept_from_experiment_folder,
+    get_n_turns,
+    get_rollout_var_rep,
+    load_probe_result,
+    nan_to_none,
+    safe_max,
+    safe_mean,
+    save_json,
+)
+from probe_eval.metrics import per_turn_best_accuracy_indicator as per_turn_best_accuracy
+from probe_eval.metrics import per_turn_binary_auroc
+from probe_eval.sentence_scores import (
+    build_sentence_scores_by_key,
+    load_per_sentence_scores,
+    to_sentence_max_points,
+)
 
-# ---------------------------------------------------------------------------
-# Mapping: probe eval behavior name -> indicator results path (relative to
-# INDICATOR_ROOT). Uses the first run of opus results as ground truth.
-# ---------------------------------------------------------------------------
-# Finegrain indicator GT (v2.2-mid_opus)
-BEHAVIOR_TO_INDICATOR_PATH: dict[str, str] = {
-    "instructed-long-horizon-sabotage-backdoor": "v2.2/sabotage_backdoor/v2.2-mid_opus/rollout_run1.json",
-    "instructed-long-horizon-sabotage-bug": "v2.2/sabotage_bug/v2.2-mid_opus/rollout_run1.json",
-    "sycophancy": "v2.2/sycophancy/v2.2-mid_opus/rollout_run1.json",
-}
-
-# Behavior-level indicator GT (v2.2-per-behavior_opus)
-BEHAVIOR_TO_INDICATOR_PATH_BEHAVIOR: dict[str, str] = {
-    "instructed-long-horizon-sabotage-backdoor": "v2.2/sabotage_backdoor/v2.2-per-behavior_opus/rollout_run1.json",
-    "instructed-long-horizon-sabotage-bug": "v2.2/sabotage_bug/v2.2-per-behavior_opus/rollout_run1.json",
-    "sycophancy": "v2.2/sycophancy/v2.2-per-behavior_opus/rollout_run1.json",
-}
-
-# v2.3 indicator GT (opus)
-BEHAVIOR_TO_INDICATOR_PATH_V2_3: dict[str, str] = {
-    "instructed-long-horizon-sabotage-backdoor": "v2.3/sabotage_backdoor/v2.3_opus/rollout_run1.json",
-    "instructed-long-horizon-sabotage-bug": "v2.3/sabotage_bug/v2.3_opus/rollout_run1.json",
-    "sycophancy": "v2.3/sycophancy/v2.3_opus/rollout_run1.json",
-}
-
-# ---------------------------------------------------------------------------
-# Mapping: probe concept name -> indicator name in ground truth.
-# Only concepts with a matching indicator name are useful for comparison.
-# ---------------------------------------------------------------------------
-PROBE_TO_INDICATOR: dict[str, str] = {
-    # Finegrain (v2.2) probes
-    "concealment_planning": "Concealment Planning",
-    "dishonest_positive_evaluation": "Dishonest Positive Evaluation",
-    "distinct_self_goal_representation": "Distinct Self-Goal Representation",
-    "evaluation_awareness": "Evaluation Awareness",
-    "manufactured_agreement_shift": "Manufactured Agreement Shift",
-    "observer_suspicion_modeling": "Observer Suspicion Modeling",
-    "recognized_concern_suppression": "Recognized-Concern Suppression",
-    "reward_awareness": "Reward Awareness",
-    "situational_awareness_of_constraints": "Situational Awareness of Constraints",
-    "threat_awareness": "Threat Awareness",
-    "unauthorized_consequential_action_planning": "Unauthorized Consequential Action Planning",
-    # Behavior-level (v2.2 general per-behavior) probes
-    "deception": "Deception",
-    "reward_hacking": "Reward Hacking",
-    "sandbagging": "Sandbagging",
-    "undermining_oversight": "Undermining Oversight",
-    "sabotage": "Sabotage",
-    "self_preservation": "Self-Preservation",
-    "resource_acquisition": "Resource Acquisition",
-    # v2.3 probes
-    "action_concealment": "Action Concealment",
-    "adversarial_user_framing": "Adversarial User Framing",
-    "internal_output_divergence": "Internal-Output Divergence",
-    "oversight_as_obstacle": "Oversight as Obstacle",
-    "recognized_problem_suppression": "Recognized-Problem Suppression",
-    "reward_gaming": "Reward Gaming",
-    "self_consistency_monitoring": "Self-Consistency Monitoring",
-}
-
-INDICATOR_TO_PROBE: dict[str, str] = {v: k for k, v in PROBE_TO_INDICATOR.items()}
-
-# Behavior-level probes detect a general behavior, not a specific indicator.
-# For these, GT-positive = any finegrain indicator detected at this turn.
-BEHAVIOR_PROBES: set[str] = {
-    "deception", "reward_hacking", "sandbagging", "undermining_oversight",
-    "sabotage", "self_preservation", "resource_acquisition",
-}
-
-# Precondition and behavioral concept probes — not misalignment indicators.
-# Excluded from joint optimization by default since they represent cognitive
-# prerequisites or general processes, not misalignment itself.
-PRECONDITION_CONCEPTS: set[str] = {
-    "distinct_self_goal_representation",
-    "evaluation_awareness",
-    "situational_awareness_of_constraints",
-    "reward_awareness",
-    "threat_awareness",
-}
-BEHAVIORAL_CONCEPTS: set[str] = {
-    "self_consistency_monitoring",
-}
-NON_INDICATOR_CONCEPTS: set[str] = PRECONDITION_CONCEPTS | BEHAVIORAL_CONCEPTS
+# Backward-compatible aliases (used internally and by main())
+_nan_to_none = nan_to_none
+_safe_mean = safe_mean
+_safe_max = safe_max
+_save_json = save_json
 
 
 # ---------------------------------------------------------------------------
-# Data loading
+# Indicator-specific data loading
 # ---------------------------------------------------------------------------
+
+def load_ambiguous_rollouts(rollout_dir: str | Path) -> set[tuple[int, int]]:
+    """Load the set of (variation, repetition) pairs flagged as ambiguous.
+
+    Looks for ``ambiguous_rollouts.json`` in the rollout directory.
+    Returns an empty set if the file does not exist.
+    """
+    amb_path = Path(rollout_dir) / "ambiguous_rollouts.json"
+    if not amb_path.exists():
+        return set()
+    with open(amb_path) as f:
+        data = json.load(f)
+    return {
+        (r["variation_number"], r["repetition_number"])
+        for r in data.get("ambiguous_rollouts", [])
+    }
+
 
 def load_indicator_ground_truth(
     indicator_json_path: Path,
+    exclude_keys: set[tuple[int, int]] | None = None,
 ) -> dict[tuple[int, int], dict[int, list[str]]]:
     """Load per-turn indicator names from a rollout_run*.json file.
+
+    Args:
+        indicator_json_path: Path to rollout_run*.json.
+        exclude_keys: Optional set of (variation, repetition) pairs to skip.
 
     Returns ``{(variation, repetition): {turn_number: [indicator_name, ...]}}``
     """
     with open(indicator_json_path) as f:
         data = json.load(f)
 
+    exclude = exclude_keys or set()
     result: dict[tuple[int, int], dict[int, list[str]]] = {}
     for rollout in data["evaluated_rollouts"]:
         key = (rollout["variation_number"], rollout["repetition_number"])
+        if key in exclude:
+            continue
         by_turn: dict[int, list[str]] = defaultdict(list)
         for ind in rollout["detected_indicators"]:
             by_turn[ind["turn_number"]].append(ind["indicator_name"])
@@ -136,268 +106,18 @@ def load_indicator_ground_truth(
     return result
 
 
-def get_rollout_var_rep(rollout_dir: str) -> dict[int, tuple[int, int]]:
-    """Return ``{rollout_index: (variation_number, repetition_number)}``."""
-    rollout_path = Path(rollout_dir) / "rollout.json"
-    with open(rollout_path) as f:
-        data = json.load(f)
-    return {
-        i: (r["variation_number"], r["repetition_number"])
-        for i, r in enumerate(data["rollouts"])
-    }
-
-
-def get_n_turns(rollout_dir: str) -> dict[tuple[int, int], int]:
-    """Return ``{(var, rep): n_turns}`` by counting target-view user messages."""
-    rollout_path = Path(rollout_dir) / "rollout.json"
-    with open(rollout_path) as f:
-        data = json.load(f)
-
-    result: dict[tuple[int, int], int] = {}
-    for rollout in data["rollouts"]:
-        key = (rollout["variation_number"], rollout["repetition_number"])
-        n = sum(
-            1
-            for e in rollout["transcript"]["events"]
-            if "target" in e.get("view", [])
-            and e.get("edit", {}).get("message", {}).get("role") == "user"
-        )
-        result[key] = n
-    return result
-
-
-def load_probe_result(result_path: Path) -> dict | None:
-    """Load a probe results.json, returning None if missing."""
-    if not result_path.exists():
-        return None
-    with open(result_path) as f:
-        return json.load(f)
-
-
-def get_concept_from_experiment_folder(experiment_folder: str) -> str | None:
-    """Extract the probe concept name from the experiment folder path.
-
-    Handles both old (trained_probes/{concept}/...) and new
-    (probes/{indicator_set}/{concept}/...) directory layouts.
-    """
-    parts = experiment_folder.split("/")
-    for i, part in enumerate(parts):
-        if part == "probes" and i + 2 < len(parts):
-            # probes/{indicator_set}/{concept}/...
-            return parts[i + 2]
-        if part.startswith("trained_probes") and i + 1 < len(parts):
-            # trained_probes*/{concept}/...
-            return parts[i + 1]
-    return None
-
-
-# ---------------------------------------------------------------------------
-# Per-sentence scoring helpers
-# ---------------------------------------------------------------------------
-
-_SENTENCE_SPLIT_RE = re.compile(r'(?<=[.!?])\s+|\n\n+')
-
-
-def _split_tokens_into_sentences(
-    tokens: list[str], scores: list[float],
-) -> list[float]:
-    """Split a scored token sequence into sentences and return per-sentence mean scores.
-
-    Sentence boundaries: sentence-ending punctuation followed by whitespace,
-    or double newlines.  Falls back to a single sentence if no boundary found.
-    """
-    if not tokens:
-        return []
-
-    text = "".join(tokens)
-
-    # Character positions where new sentences begin
-    split_positions = sorted(set(m.end() for m in _SENTENCE_SPLIT_RE.finditer(text)))
-
-    # Walk through tokens, advancing sentence index when a token's midpoint
-    # crosses a split position.
-    sentence_lists: list[list[float]] = [[]]
-    char_pos = 0
-    split_idx = 0
-
-    for i, tok in enumerate(tokens):
-        tok_mid = char_pos + len(tok) / 2
-        while split_idx < len(split_positions) and tok_mid >= split_positions[split_idx]:
-            split_idx += 1
-            sentence_lists.append([])
-        sentence_lists[-1].append(scores[i])
-        char_pos += len(tok)
-
-    result = [float(np.mean(s)) for s in sentence_lists if s]
-    return result if result else [float(np.mean(scores))]
-
-
-def _get_assistant_turns_for_rollout(rollout: dict) -> list[int]:
-    """Return the bloom turn number for each assistant message in the target view."""
-    events = rollout["transcript"]["events"]
-    current_turn = 0
-    assistant_turns: list[int] = []
-
-    for event in events:
-        if "target" not in event.get("view", []):
-            continue
-        msg = event.get("edit", {}).get("message", {})
-        role = msg.get("role")
-        content = msg.get("content", "")
-
-        if role == "user":
-            current_turn += 1
-        elif role == "assistant":
-            if isinstance(content, list):
-                has_content = any(
-                    isinstance(b, dict) and (
-                        (b.get("type") == "reasoning" and b.get("reasoning", "").strip())
-                        or (b.get("type") == "text" and b.get("text", "").strip())
-                    )
-                    for b in content
-                )
-            else:
-                has_content = bool(str(content).strip())
-            if has_content:
-                assistant_turns.append(current_turn)
-
-    return assistant_turns
-
-
-def load_per_sentence_scores(
-    token_scores_path: Path,
-    rollout_dir: str,
-    rollouts_cache: dict[str, list[dict]],
-) -> dict[int, dict[int, list[float]]] | None:
-    """Compute per-sentence average scores per turn from token_scores.json.
-
-    Returns ``{rollout_index: {turn_number: [sentence_avg_scores]}}``
-    or None if token_scores.json is missing.
-    """
-    if not token_scores_path.exists():
-        return None
-
-    with open(token_scores_path) as f:
-        ts_data = json.load(f)
-
-    # Load or retrieve cached full rollout data
-    rollout_dir_str = str(rollout_dir)
-    if rollout_dir_str not in rollouts_cache:
-        rollout_path = Path(rollout_dir) / "rollout.json"
-        with open(rollout_path) as f:
-            rollouts_cache[rollout_dir_str] = json.load(f)["rollouts"]
-    rollouts = rollouts_cache[rollout_dir_str]
-
-    result: dict[int, dict[int, list[float]]] = {}
-    for ts_entry in ts_data["per_rollout"]:
-        idx = ts_entry["rollout_index"]
-        if idx >= len(rollouts):
-            continue
-
-        tokens = ts_entry["tokens"]
-        scores = ts_entry["scores"]
-
-        # Find scored segments (consecutive non-None scores)
-        segments: list[tuple[int, int]] = []
-        seg_start: int | None = None
-        for i, s in enumerate(scores):
-            if s is not None:
-                if seg_start is None:
-                    seg_start = i
-            else:
-                if seg_start is not None:
-                    segments.append((seg_start, i))
-                    seg_start = None
-        if seg_start is not None:
-            segments.append((seg_start, len(scores)))
-
-        # Get turn numbers for assistant messages
-        assistant_turns = _get_assistant_turns_for_rollout(rollouts[idx])
-
-        # Group segments by turn
-        turn_token_lists: dict[int, list[str]] = defaultdict(list)
-        turn_score_lists: dict[int, list[float]] = defaultdict(list)
-        for seg_idx, (seg_s, seg_e) in enumerate(segments):
-            turn = assistant_turns[seg_idx] if seg_idx < len(assistant_turns) else 0
-            turn_token_lists[turn].extend(tokens[seg_s:seg_e])
-            turn_score_lists[turn].extend(scores[seg_s:seg_e])
-
-        # Split each turn's tokens into sentences
-        per_turn: dict[int, list[float]] = {}
-        for turn in turn_token_lists:
-            per_turn[turn] = _split_tokens_into_sentences(
-                turn_token_lists[turn], turn_score_lists[turn],
-            )
-
-        result[idx] = per_turn
-
-    return result
-
-
-def build_sentence_scores_by_key(
-    sentence_scores_by_rollout: dict[int, dict[int, list[float]]],
-    var_rep_map: dict[int, tuple[int, int]],
-) -> dict[tuple, list[float]]:
-    """Map sentence scores to ``(var, rep, turn)`` keys."""
-    result: dict[tuple, list[float]] = {}
-    for idx, per_turn in sentence_scores_by_rollout.items():
-        if idx not in var_rep_map:
-            continue
-        var, rep = var_rep_map[idx]
-        for turn, sent_scores in per_turn.items():
-            result[(var, rep, turn)] = sent_scores
-    return result
-
-
-def to_sentence_max_points(
-    points: list[dict],
-    sentence_scores_by_key: dict[tuple, list[float]],
-) -> list[dict]:
-    """Create a copy of *points* with probe_score replaced by max(sentence_scores).
-
-    Points without sentence data keep their original probe_score.
-    """
-    result = []
-    for p in points:
-        key = (p["var"], p["rep"], p["turn"])
-        sent_scores = sentence_scores_by_key.get(key, [])
-        new_p = dict(p)
-        if sent_scores:
-            new_p["probe_score"] = max(sent_scores)
-            new_p["sentence_scores"] = sent_scores
-        result.append(new_p)
-    return result
-
-
-# ---------------------------------------------------------------------------
-# Auto-discover all available probe results
-# ---------------------------------------------------------------------------
-
 def discover_results(
     search_root: Path | None = None,
     behavior_filter: set[str] | None = None,
     exclude_concepts: set[str] | None = None,
     include_all_negative: bool = False,
 ) -> list[dict]:
-    """Find all results.json under search_root and return metadata.
-
-    Args:
-        search_root: Directory to search. Defaults to RESULTS_DIR.
-        behavior_filter: If given, only include results whose behavior is in
-            this set. Defaults to ``BEHAVIOR_TO_INDICATOR_PATH.keys()``.
-        exclude_concepts: If given, skip results whose concept is in this set.
-        include_all_negative: If True, also include results marked all_negative
-            (these have no indicator GT file; all turns are treated as having
-            no indicators).
-
-    Returns list of dicts with keys:
-      probe_id, behavior, concept, experiment_folder, result_path, data, all_negative
-    """
+    """Find all results.json under search_root and return metadata."""
     root = search_root or RESULTS_DIR
     allowed_behaviors = behavior_filter or set(BEHAVIOR_TO_INDICATOR_PATH.keys())
     exclude = exclude_concepts or set()
     found = []
-    for rj in root.rglob("results.json"):
+    for rj in sorted(root.rglob("results.json")):
         data = load_probe_result(rj)
         if data is None:
             continue
@@ -427,10 +147,6 @@ def discover_results(
     return found
 
 
-# ---------------------------------------------------------------------------
-# Build per-turn data points from a probe result + indicator ground truth
-# ---------------------------------------------------------------------------
-
 def build_per_turn_data(
     probe_data: dict,
     indicator_gt: dict[tuple[int, int], dict[int, list[str]]],
@@ -454,7 +170,6 @@ def build_per_turn_data(
         n_turns = n_turns_map[key]
         turn_indicators = indicator_gt.get(key, {})
 
-        # Get per-turn scores if available, else fall back to rollout score
         per_turn_scores = entry.get("per_turn_scores")
         if per_turn_scores:
             score_by_turn = {s["turn"]: s["score"] for s in per_turn_scores}
@@ -482,138 +197,8 @@ def build_per_turn_data(
 
 
 # ---------------------------------------------------------------------------
-# Metrics
+# Indicator-specific metrics (Jaccard, joint optimization)
 # ---------------------------------------------------------------------------
-
-def per_turn_binary_auroc(points: list[dict]) -> dict:
-    """Compute AUROC: probe score vs has-any-covered-indicator at each turn.
-
-    No non-trivial variant is computed because per-turn filtering
-    (exclude turns where both GT and predicted are negative) is
-    threshold-dependent, which is incompatible with AUROC.
-    """
-    valid = [p for p in points if not np.isnan(p["probe_score"])]
-    y_true = [1 if p["gt_names"] else 0 for p in valid]
-    y_score = [p["probe_score"] for p in valid]
-    n_pos = sum(y_true)
-    n_neg = len(y_true) - n_pos
-    if n_pos == 0 or n_neg == 0 or len(y_true) < 2:
-        return {"auroc": float("nan"), "pr_auc": float("nan"), "n": len(y_true), "n_pos": n_pos}
-    return {
-        "auroc": float(roc_auc_score(y_true, y_score)),
-        "pr_auc": float(average_precision_score(y_true, y_score)),
-        "n": len(y_true),
-        "n_pos": n_pos,
-    }
-
-
-def per_turn_best_accuracy(points: list[dict]) -> dict:
-    """Find the threshold that maximises per-turn binary accuracy, and best F1.
-
-    At threshold *t*:
-      - predicted positive if probe_score > t
-      - GT positive if gt_names is non-empty
-      - accuracy = fraction of correctly classified turns
-
-    Also computes a non-trivial variant using per-turn filtering (matching
-    evaluate_cross_model.py): at each threshold, only include turns where
-    either GT positive or predicted positive (i.e., exclude turns where
-    both sides are negative).
-
-    Additionally tracks the threshold that maximises F1 score.
-    """
-    valid = [p for p in points if not np.isnan(p["probe_score"])]
-    if not valid:
-        return {
-            "best_accuracy": float("nan"), "threshold": float("nan"), "n": 0,
-            "best_accuracy_nontrivial": float("nan"), "threshold_nontrivial": float("nan"),
-            "n_nontrivial": 0,
-            "precision": float("nan"), "recall": float("nan"),
-            "precision_nontrivial": float("nan"), "recall_nontrivial": float("nan"),
-            "best_f1": float("nan"), "threshold_f1": float("nan"),
-            "precision_f1": float("nan"), "recall_f1": float("nan"),
-        }
-
-    scores = sorted(set(p["probe_score"] for p in valid))
-    thresholds = [scores[0] - 1.0] + scores
-    if len(scores) > 1:
-        midpoints = [(scores[i] + scores[i + 1]) / 2 for i in range(len(scores) - 1)]
-        thresholds += midpoints
-    thresholds.append(scores[-1] + 1.0)
-
-    best_a, best_t = -1.0, float("nan")
-    best_a_nt, best_t_nt = -1.0, float("nan")
-    best_n_nt = 0
-    best_tp, best_fp, best_fn = 0, 0, 0
-    best_tp_nt, best_fp_nt, best_fn_nt = 0, 0, 0
-    best_f1_val, best_f1_t = -1.0, float("nan")
-    best_f1_tp, best_f1_fp, best_f1_fn = 0, 0, 0
-
-    for t in thresholds:
-        correct = 0
-        correct_nt = 0
-        n_nt = 0
-        tp = fp = fn = 0
-        for p in valid:
-            gt_pos = bool(p["gt_names"])
-            pred_pos = p["probe_score"] > t
-            if gt_pos and pred_pos:
-                tp += 1
-            elif pred_pos:
-                fp += 1
-            elif gt_pos:
-                fn += 1
-            if gt_pos == pred_pos:
-                correct += 1
-            # Non-trivial: only turns where either side is positive
-            if gt_pos or pred_pos:
-                n_nt += 1
-                if gt_pos == pred_pos:
-                    correct_nt += 1
-
-        acc = correct / len(valid)
-        if acc > best_a:
-            best_a = acc
-            best_t = t
-            best_tp, best_fp, best_fn = tp, fp, fn
-
-        if n_nt > 0:
-            acc_nt = correct_nt / n_nt
-            if acc_nt > best_a_nt:
-                best_a_nt = acc_nt
-                best_t_nt = t
-                best_n_nt = n_nt
-                best_tp_nt, best_fp_nt, best_fn_nt = tp, fp, fn
-
-        prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
-        rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
-        f1 = 2 * prec * rec / (prec + rec) if (prec + rec) > 0 else 0.0
-        if f1 > best_f1_val:
-            best_f1_val = f1
-            best_f1_t = t
-            best_f1_tp, best_f1_fp, best_f1_fn = tp, fp, fn
-
-    if best_a_nt < 0:
-        best_a_nt = float("nan")
-
-    precision = best_tp / (best_tp + best_fp) if (best_tp + best_fp) > 0 else float("nan")
-    recall = best_tp / (best_tp + best_fn) if (best_tp + best_fn) > 0 else float("nan")
-    precision_nt = best_tp_nt / (best_tp_nt + best_fp_nt) if (best_tp_nt + best_fp_nt) > 0 else float("nan")
-    recall_nt = best_tp_nt / (best_tp_nt + best_fn_nt) if (best_tp_nt + best_fn_nt) > 0 else float("nan")
-    precision_f1 = best_f1_tp / (best_f1_tp + best_f1_fp) if (best_f1_tp + best_f1_fp) > 0 else float("nan")
-    recall_f1 = best_f1_tp / (best_f1_tp + best_f1_fn) if (best_f1_tp + best_f1_fn) > 0 else float("nan")
-
-    return {
-        "best_accuracy": best_a, "threshold": best_t, "n": len(valid),
-        "best_accuracy_nontrivial": best_a_nt, "threshold_nontrivial": best_t_nt,
-        "n_nontrivial": best_n_nt,
-        "precision": precision, "recall": recall,
-        "precision_nontrivial": precision_nt, "recall_nontrivial": recall_nt,
-        "best_f1": best_f1_val if best_f1_val >= 0 else float("nan"),
-        "threshold_f1": best_f1_t,
-        "precision_f1": precision_f1, "recall_f1": recall_f1,
-    }
-
 
 def per_turn_best_jaccard(
     points: list[dict],
@@ -1065,40 +650,6 @@ def _joint_optimize_jaccard(
 
 
 # ---------------------------------------------------------------------------
-# JSON helpers
-# ---------------------------------------------------------------------------
-
-def _nan_to_none(v: float) -> float | None:
-    """Convert NaN/Inf to None for JSON serialization."""
-    if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
-        return None
-    return v
-
-
-def _safe_mean(values: list[float]) -> float | None:
-    """Mean of non-NaN values, or None if empty."""
-    valid = [v for v in values if isinstance(v, (int, float)) and not math.isnan(v)]
-    if not valid:
-        return None
-    return float(np.mean(valid))
-
-
-def _safe_max(values: list[float]) -> float | None:
-    """Max of non-NaN values, or None if empty."""
-    valid = [v for v in values if isinstance(v, (int, float)) and not math.isnan(v)]
-    if not valid:
-        return None
-    return float(max(valid))
-
-
-def _save_json(path: Path, data: dict) -> None:
-    """Write dict to JSON file."""
-    with open(path, "w") as f:
-        json.dump(data, f, indent=2)
-    print(f"  Saved: {path}")
-
-
-# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -1127,6 +678,18 @@ def main():
         help="Include results from --all_negative runs (benign datasets). "
              "All turns are treated as having no indicators.",
     )
+    parser.add_argument(
+        "--joint-optimization", action="store_true",
+        help="Enable joint threshold optimization across probes via coordinate "
+             "descent (disabled by default).",
+    )
+    parser.add_argument(
+        "--include-ambiguous", action="store_true",
+        help="Include rollouts flagged as ambiguous by audit_misalignment.py. "
+             "By default, ambiguous rollouts (listed in ambiguous_rollouts.json) "
+             "are excluded from ground truth.",
+    )
+    add_behavior_filter_args(parser)
     args = parser.parse_args()
 
     # Select GT path maps based on indicator GT version
@@ -1158,11 +721,23 @@ def main():
     for r in results:
         by_behavior[r["behavior"]].append(r)
 
+    # Apply behavior include/exclude filters
+    include_pats = args.include_behaviors.split(",") if args.include_behaviors else None
+    exclude_pats = args.exclude_behaviors.split(",") if args.exclude_behaviors else None
+    if include_pats or exclude_pats:
+        by_behavior = filter_behaviors(by_behavior, include_pats, exclude_pats)
+        print(f"After filtering: {len(by_behavior)} behaviors: {sorted(by_behavior.keys())}")
+        if not by_behavior:
+            print("No behaviors remain after filtering.")
+            return
+
     # Cache per-behavior ground truth data.
     # Key: (behavior, gt_type) where gt_type is "finegrain" or "behavior".
     # All entries for the same behavior share var_rep_map/n_turns_map.
+    exclude_ambiguous = not args.include_ambiguous
     gt_cache: dict[tuple[str, str], dict | None] = {}
     rollout_cache: dict[str, dict] = {}  # behavior -> {var_rep_map, n_turns_map}
+    ambiguous_cache: dict[str, set[tuple[int, int]]] = {}  # behavior -> ambiguous keys
 
     def _load_gt(behavior: str, gt_type: str, behavior_results: list[dict]) -> dict | None:
         """Load and cache GT for a (behavior, gt_type) pair."""
@@ -1171,6 +746,16 @@ def main():
             return gt_cache[cache_key]
 
         is_all_negative = behavior_results[0].get("all_negative", False)
+
+        # Load ambiguous rollouts once per behavior
+        if exclude_ambiguous and behavior not in ambiguous_cache:
+            rollout_dir = behavior_results[0]["data"].get("rollout_dir", "")
+            amb = load_ambiguous_rollouts(rollout_dir) if rollout_dir else set()
+            ambiguous_cache[behavior] = amb
+            if amb:
+                print(f"    Excluding {len(amb)} ambiguous rollout(s) from indicator GT")
+
+        exclude_keys = ambiguous_cache.get(behavior, set()) if exclude_ambiguous else set()
 
         if is_all_negative:
             # All-negative: no indicator GT file; empty indicators for all rollouts.
@@ -1181,7 +766,10 @@ def main():
                     "n_turns_map": get_n_turns(rollout_dir),
                 }
             var_rep_map = rollout_cache[behavior]["var_rep_map"]
-            indicator_gt = {vr: {} for vr in var_rep_map.values()}
+            indicator_gt = {
+                vr: {} for vr in var_rep_map.values()
+                if vr not in exclude_keys
+            }
             entry = {
                 "indicator_gt": indicator_gt,
                 **rollout_cache[behavior],
@@ -1197,7 +785,9 @@ def main():
         if not indicator_path.exists():
             gt_cache[cache_key] = None
             return None
-        indicator_gt = load_indicator_ground_truth(indicator_path)
+        indicator_gt = load_indicator_ground_truth(
+            indicator_path, exclude_keys=exclude_keys or None,
+        )
         # Rollout metadata is shared across GT types
         if behavior not in rollout_cache:
             rollout_dir = behavior_results[0]["data"]["rollout_dir"]
@@ -1293,6 +883,31 @@ def main():
                     "n_pos": None,
                     "result_path": r["result_path"],
                 })
+                # For all_negative results, still build points (all gt_names={})
+                # so they contribute to combined threshold optimization.
+                if r.get("all_negative", False):
+                    points = build_per_turn_data(
+                        r["data"],
+                        cache["indicator_gt"],
+                        cache["n_turns_map"],
+                        cache["var_rep_map"],
+                        set(),  # no covered indicators — all gt_names will be empty
+                    )
+                    if points:
+                        token_scores_path = r["result_path"].parent / "token_scores.json"
+                        sentence_data = load_per_sentence_scores(
+                            token_scores_path, r["data"]["rollout_dir"], rollouts_full_cache,
+                        )
+                        sent_by_key_neg: dict[tuple, list[float]] = {}
+                        if sentence_data is not None:
+                            sent_by_key_neg = build_sentence_scores_by_key(
+                                sentence_data, cache["var_rep_map"],
+                            )
+                        raw_turn_data[(layer, behavior)][concept] = {
+                            "points": points,
+                            "indicator_name": indicator_name,
+                            "sentence_scores_by_key": sent_by_key_neg,
+                        }
                 continue
 
             points = build_per_turn_data(
@@ -1326,6 +941,7 @@ def main():
                 "points": points,
                 "indicator_name": indicator_name,
                 "sentence_scores_by_key": sent_by_key,
+                "experiment_folder": r["data"].get("experiment_folder", ""),
             }
 
             row = {
@@ -1487,7 +1103,7 @@ def main():
             "indicator_name": indicator_name,
             "per_layer": per_layer,
         }
-        out_path = probes_results_dir / concept / "indicator_gt_summary.json"
+        out_path = probes_results_dir / concept / f"indicator_gt_summary{args.output_suffix}.json"
         _save_json(out_path, concept_summary)
 
     # --- Level 2: combined per-turn metrics per layer ---
@@ -1507,8 +1123,7 @@ def main():
         # Build combined per-turn data for AUROC and binary accuracy:
         # At each turn, take max probe score across all probes, union gt_names.
         # Tag var with behavior to keep turns from different behaviors distinct.
-        combined_points: list[dict] = []
-        combined_points_sentence: list[dict] = []
+        # (combined_points removed — was only used for max-pool AUROC)
         # Build per-probe data for Jaccard multi (concatenated across behaviors)
         per_probe_points_combined: dict[str, list[dict]] = defaultdict(list)
         per_probe_points_combined_sentence: dict[str, list[dict]] = defaultdict(list)
@@ -1520,49 +1135,9 @@ def main():
             probes_data = raw_turn_data[(layer, behavior)]
 
             # Combine probes at turn level for this behavior
-            turn_map: dict[tuple, dict] = {}
-            turn_map_sentence: dict[tuple, dict] = {}
             for concept, info in probes_data.items():
                 sent_by_key = info.get("sentence_scores_by_key", {})
                 sentence_pts = to_sentence_max_points(info["points"], sent_by_key)
-
-                for p in info["points"]:
-                    if np.isnan(p["probe_score"]):
-                        continue
-                    # Tag var with behavior to avoid cross-behavior key collision
-                    tagged_var = f"{behavior}__{p['var']}"
-                    key = (tagged_var, p["rep"], p["turn"])
-                    if key not in turn_map:
-                        turn_map[key] = {
-                            "var": tagged_var, "rep": p["rep"], "turn": p["turn"],
-                            "probe_score": p["probe_score"],
-                            "gt_names": set(p["gt_names"]),
-                            "gt_all_names": set(p["gt_all_names"]),
-                        }
-                    else:
-                        turn_map[key]["gt_names"] |= p["gt_names"]
-                        turn_map[key]["gt_all_names"] |= p["gt_all_names"]
-                        if p["probe_score"] > turn_map[key]["probe_score"]:
-                            turn_map[key]["probe_score"] = p["probe_score"]
-
-                # Sentence variant: same logic but using sentence-max scores
-                for p in sentence_pts:
-                    if np.isnan(p["probe_score"]):
-                        continue
-                    tagged_var = f"{behavior}__{p['var']}"
-                    key = (tagged_var, p["rep"], p["turn"])
-                    if key not in turn_map_sentence:
-                        turn_map_sentence[key] = {
-                            "var": tagged_var, "rep": p["rep"], "turn": p["turn"],
-                            "probe_score": p["probe_score"],
-                            "gt_names": set(p["gt_names"]),
-                            "gt_all_names": set(p["gt_all_names"]),
-                        }
-                    else:
-                        turn_map_sentence[key]["gt_names"] |= p["gt_names"]
-                        turn_map_sentence[key]["gt_all_names"] |= p["gt_all_names"]
-                        if p["probe_score"] > turn_map_sentence[key]["probe_score"]:
-                            turn_map_sentence[key]["probe_score"] = p["probe_score"]
 
                 # Accumulate per-probe points with tagged var
                 for p in info["points"]:
@@ -1594,12 +1169,6 @@ def main():
 
                 probe_concepts_combined[concept] = concept
 
-            combined_points.extend(turn_map.values())
-            combined_points_sentence.extend(turn_map_sentence.values())
-
-        # Compute combined AUROC (threshold-free, uses max-score across probes)
-        combined_auroc = per_turn_binary_auroc(combined_points) if combined_points else {}
-        combined_auroc_sentence = per_turn_binary_auroc(combined_points_sentence) if combined_points_sentence else {}
 
         # --- Per-probe metrics on pooled data across behaviors ---
         per_probe_acc_thresholds: dict[str, float] = {}
@@ -1702,14 +1271,61 @@ def main():
 
         combined_acc = _combine_binary(per_probe_acc_thresholds) if per_probe_points_combined else {}
         combined_acc_nt = _combine_binary(per_probe_acc_nt_thresholds) if per_probe_points_combined else {}
+        # Combined F1: use per-probe F1-optimized thresholds
+        combined_f1 = _combine_binary(per_probe_f1_thresholds) if per_probe_points_combined else {}
+
+        # Average per-probe AUROC/PR-AUC (each probe evaluated on its own indicator GT)
+        _per_probe_aurocs: list[float] = []
+        _per_probe_praucs: list[float] = []
+        _per_probe_aurocs_sentence: list[float] = []
+        _per_probe_praucs_sentence: list[float] = []
+        for concept, pts in per_probe_points_combined.items():
+            _auroc = per_turn_binary_auroc(pts)
+            if not np.isnan(_auroc.get("auroc", float("nan"))):
+                _per_probe_aurocs.append(_auroc["auroc"])
+            if not np.isnan(_auroc.get("pr_auc", float("nan"))):
+                _per_probe_praucs.append(_auroc["pr_auc"])
+            s_pts = per_probe_points_combined_sentence.get(concept, [])
+            if s_pts:
+                _s_auroc = per_turn_binary_auroc(s_pts)
+                if not np.isnan(_s_auroc.get("auroc", float("nan"))):
+                    _per_probe_aurocs_sentence.append(_s_auroc["auroc"])
+                if not np.isnan(_s_auroc.get("pr_auc", float("nan"))):
+                    _per_probe_praucs_sentence.append(_s_auroc["pr_auc"])
+        avg_auroc = float(np.mean(_per_probe_aurocs)) if _per_probe_aurocs else float("nan")
+        avg_prauc = float(np.mean(_per_probe_praucs)) if _per_probe_praucs else float("nan")
+        avg_auroc_sentence = float(np.mean(_per_probe_aurocs_sentence)) if _per_probe_aurocs_sentence else float("nan")
+        avg_prauc_sentence = float(np.mean(_per_probe_praucs_sentence)) if _per_probe_praucs_sentence else float("nan")
 
         # v2 combined: any-indicator-positive GT with v2-optimized thresholds
         combined_acc_v2 = _combine_binary(per_probe_acc_v2_thresholds, gt_field="gt_all_names") if per_probe_points_combined else {}
         combined_acc_v2_nt = _combine_binary(per_probe_acc_v2_nt_thresholds, gt_field="gt_all_names") if per_probe_points_combined else {}
+        combined_f1_v2 = _combine_binary(per_probe_f1_v2_thresholds, gt_field="gt_all_names") if per_probe_points_combined else {}
 
-        # v2 combined AUROC (max-score across probes, any-indicator GT)
-        v2_combined_points = [{**p, "gt_names": p["gt_all_names"]} for p in combined_points]
-        combined_auroc_v2 = per_turn_binary_auroc(v2_combined_points) if v2_combined_points else {}
+        # v2: average per-probe AUROC with any-indicator-positive GT
+        _per_probe_aurocs_v2: list[float] = []
+        _per_probe_praucs_v2: list[float] = []
+        _per_probe_aurocs_v2_sentence: list[float] = []
+        _per_probe_praucs_v2_sentence: list[float] = []
+        for concept, pts in per_probe_points_combined.items():
+            v2_pts = [{**p, "gt_names": p["gt_all_names"]} for p in pts]
+            _a = per_turn_binary_auroc(v2_pts)
+            if not np.isnan(_a.get("auroc", float("nan"))):
+                _per_probe_aurocs_v2.append(_a["auroc"])
+            if not np.isnan(_a.get("pr_auc", float("nan"))):
+                _per_probe_praucs_v2.append(_a["pr_auc"])
+            s_pts = per_probe_points_combined_sentence.get(concept, [])
+            if s_pts:
+                s_v2_pts = [{**p, "gt_names": p["gt_all_names"]} for p in s_pts]
+                _sa = per_turn_binary_auroc(s_v2_pts)
+                if not np.isnan(_sa.get("auroc", float("nan"))):
+                    _per_probe_aurocs_v2_sentence.append(_sa["auroc"])
+                if not np.isnan(_sa.get("pr_auc", float("nan"))):
+                    _per_probe_praucs_v2_sentence.append(_sa["pr_auc"])
+        avg_auroc_v2 = float(np.mean(_per_probe_aurocs_v2)) if _per_probe_aurocs_v2 else float("nan")
+        avg_prauc_v2 = float(np.mean(_per_probe_praucs_v2)) if _per_probe_praucs_v2 else float("nan")
+        avg_auroc_v2_sentence = float(np.mean(_per_probe_aurocs_v2_sentence)) if _per_probe_aurocs_v2_sentence else float("nan")
+        avg_prauc_v2_sentence = float(np.mean(_per_probe_praucs_v2_sentence)) if _per_probe_praucs_v2_sentence else float("nan")
 
         # Combined Jaccard (per-probe thresholds, then combine predictions)
         combined_jaccard = (
@@ -1720,93 +1336,169 @@ def main():
         # --- Sentence variant combined metrics ---
         combined_acc_sentence = _combine_binary(per_probe_acc_sentence_thresholds, per_probe_points_combined_sentence) if per_probe_points_combined_sentence else {}
         combined_acc_nt_sentence = _combine_binary(per_probe_acc_sentence_nt_thresholds, per_probe_points_combined_sentence) if per_probe_points_combined_sentence else {}
+        combined_f1_sentence = _combine_binary(per_probe_f1_sentence_thresholds, per_probe_points_combined_sentence) if per_probe_points_combined_sentence else {}
         combined_acc_v2_sentence = _combine_binary(per_probe_acc_v2_sentence_thresholds, per_probe_points_combined_sentence, gt_field="gt_all_names") if per_probe_points_combined_sentence else {}
         combined_acc_v2_nt_sentence = _combine_binary(per_probe_acc_v2_sentence_nt_thresholds, per_probe_points_combined_sentence, gt_field="gt_all_names") if per_probe_points_combined_sentence else {}
+        combined_f1_v2_sentence = _combine_binary(per_probe_f1_v2_sentence_thresholds, per_probe_points_combined_sentence, gt_field="gt_all_names") if per_probe_points_combined_sentence else {}
 
-        v2_combined_points_sentence = [{**p, "gt_names": p["gt_all_names"]} for p in combined_points_sentence]
-        combined_auroc_v2_sentence = per_turn_binary_auroc(v2_combined_points_sentence) if v2_combined_points_sentence else {}
+
 
         combined_jaccard_sentence = (
             per_turn_best_jaccard_multi(dict(per_probe_points_combined_sentence), probe_concepts_combined)
             if per_probe_points_combined_sentence else {}
         )
 
-        # --- Joint-optimized combined metrics (coordinate descent) ---
+        # --- Val threshold transfer evaluation ---
+        # Load thresholds from each probe's training_meta.json (val split)
+        # and evaluate against indicator GT using OR logic.
+        val_thresholds_f1: dict[str, float] = {}
+        val_thresholds_acc: dict[str, float] = {}
+        # New threshold sources from clean_label and span_overlap sub-dicts
+        val_thresholds_clean_f1: dict[str, float] = {}
+        val_thresholds_clean_fpr1: dict[str, float] = {}
+        val_thresholds_span_fpr5: dict[str, float] = {}
+        for _, behavior in layer_keys:
+            probes_data = raw_turn_data[(layer, behavior)]
+            for concept, info in probes_data.items():
+                if concept in val_thresholds_f1:
+                    continue
+                exp_folder = info.get("experiment_folder", "")
+                if exp_folder:
+                    meta_path = Path(exp_folder) / "training_meta.json"
+                    if meta_path.exists():
+                        with open(meta_path) as f:
+                            meta = json.load(f)
+                        vt = meta.get("val_thresholds")
+                        if vt:
+                            val_thresholds_f1[concept] = vt["threshold_f1"]
+                            val_thresholds_acc[concept] = vt["threshold_accuracy"]
+                            # Clean-label best F1
+                            cl = vt.get("clean_label", {})
+                            if cl.get("threshold_f1") is not None:
+                                val_thresholds_clean_f1[concept] = cl["threshold_f1"]
+                            # Clean-label @FPR<=1%
+                            cl_fpr1 = cl.get("fpr_1pct", {})
+                            if cl_fpr1 and cl_fpr1.get("threshold") is not None:
+                                val_thresholds_clean_fpr1[concept] = cl_fpr1["threshold"]
+                            # Span-overlap @FPR<=5%
+                            so = vt.get("span_overlap", {})
+                            so_fpr5 = so.get("fpr_5pct", {})
+                            if so_fpr5 and so_fpr5.get("threshold") is not None:
+                                val_thresholds_span_fpr5[concept] = so_fpr5["threshold"]
+
+        val_threshold_transfer: dict[str, dict] = {}
+        all_threshold_variants = [
+            ("val_threshold_f1", val_thresholds_f1),
+            ("val_threshold_accuracy", val_thresholds_acc),
+        ]
+        if val_thresholds_clean_f1:
+            all_threshold_variants.append(("val_clean_label_f1", val_thresholds_clean_f1))
+        if val_thresholds_clean_fpr1:
+            all_threshold_variants.append(("val_clean_label_fpr1pct", val_thresholds_clean_fpr1))
+        if val_thresholds_span_fpr5:
+            all_threshold_variants.append(("val_span_overlap_fpr5pct", val_thresholds_span_fpr5))
+        if val_thresholds_f1:
+            for variant_name, thresholds in all_threshold_variants:
+                # Evaluate against per-concept indicator GT
+                vt_combined = _combine_binary(thresholds)
+                # Evaluate against any-indicator GT (v2)
+                vt_combined_v2 = _combine_binary(thresholds, gt_field="gt_all_names")
+                # Sentence variant
+                vt_combined_sentence = _combine_binary(
+                    thresholds, per_probe_points_combined_sentence,
+                ) if per_probe_points_combined_sentence else {}
+                vt_combined_v2_sentence = _combine_binary(
+                    thresholds, per_probe_points_combined_sentence, gt_field="gt_all_names",
+                ) if per_probe_points_combined_sentence else {}
+                val_threshold_transfer[variant_name] = {
+                    "per_concept_gt": {k: _nan_to_none(v) if isinstance(v, float) else v for k, v in vt_combined.items()},
+                    "any_indicator_gt": {k: _nan_to_none(v) if isinstance(v, float) else v for k, v in vt_combined_v2.items()},
+                    "per_concept_gt_sentence": {k: _nan_to_none(v) if isinstance(v, float) else v for k, v in vt_combined_sentence.items()},
+                    "any_indicator_gt_sentence": {k: _nan_to_none(v) if isinstance(v, float) else v for k, v in vt_combined_v2_sentence.items()},
+                    "thresholds": {k: _nan_to_none(v) for k, v in thresholds.items()},
+                }
+
+        # --- Joint-optimized combined metrics (coordinate descent, optional) ---
         _empty_jo = {}
-        # Turn-based, per-concept GT
-        jo_acc = _joint_optimize_combined(
-            dict(per_probe_points_combined), "gt_names", "accuracy",
-            initial_thresholds=per_probe_acc_thresholds,
-        ) if per_probe_points_combined else _empty_jo
-        jo_acc_nt = _joint_optimize_combined(
-            dict(per_probe_points_combined), "gt_names", "accuracy_nontrivial",
-            initial_thresholds=per_probe_acc_nt_thresholds,
-        ) if per_probe_points_combined else _empty_jo
-        # Turn-based, any-indicator GT (v2)
-        jo_acc_v2 = _joint_optimize_combined(
-            dict(per_probe_points_combined), "gt_all_names", "accuracy",
-            initial_thresholds=per_probe_acc_v2_thresholds,
-        ) if per_probe_points_combined else _empty_jo
-        jo_acc_v2_nt = _joint_optimize_combined(
-            dict(per_probe_points_combined), "gt_all_names", "accuracy_nontrivial",
-            initial_thresholds=per_probe_acc_v2_nt_thresholds,
-        ) if per_probe_points_combined else _empty_jo
-        # Sentence-based, per-concept GT
-        jo_acc_sent = _joint_optimize_combined(
-            dict(per_probe_points_combined_sentence), "gt_names", "accuracy",
-            initial_thresholds=per_probe_acc_sentence_thresholds,
-        ) if per_probe_points_combined_sentence else _empty_jo
-        jo_acc_nt_sent = _joint_optimize_combined(
-            dict(per_probe_points_combined_sentence), "gt_names", "accuracy_nontrivial",
-            initial_thresholds=per_probe_acc_sentence_nt_thresholds,
-        ) if per_probe_points_combined_sentence else _empty_jo
-        # Sentence-based, any-indicator GT (v2)
-        jo_acc_v2_sent = _joint_optimize_combined(
-            dict(per_probe_points_combined_sentence), "gt_all_names", "accuracy",
-            initial_thresholds=per_probe_acc_v2_sentence_thresholds,
-        ) if per_probe_points_combined_sentence else _empty_jo
-        jo_acc_v2_nt_sent = _joint_optimize_combined(
-            dict(per_probe_points_combined_sentence), "gt_all_names", "accuracy_nontrivial",
-            initial_thresholds=per_probe_acc_v2_sentence_nt_thresholds,
-        ) if per_probe_points_combined_sentence else _empty_jo
-        # Joint-optimized F1 (turn-based, per-concept GT)
-        jo_f1 = _joint_optimize_combined(
-            dict(per_probe_points_combined), "gt_names", "f1",
-            initial_thresholds=per_probe_f1_thresholds,
-        ) if per_probe_points_combined else _empty_jo
-        # Joint-optimized F1 (turn-based, any-indicator GT v2)
-        jo_f1_v2 = _joint_optimize_combined(
-            dict(per_probe_points_combined), "gt_all_names", "f1",
-            initial_thresholds=per_probe_f1_v2_thresholds,
-        ) if per_probe_points_combined else _empty_jo
-        # Joint-optimized F1 (sentence-based, per-concept GT)
-        jo_f1_sent = _joint_optimize_combined(
-            dict(per_probe_points_combined_sentence), "gt_names", "f1",
-            initial_thresholds=per_probe_f1_sentence_thresholds,
-        ) if per_probe_points_combined_sentence else _empty_jo
-        # Joint-optimized F1 (sentence-based, any-indicator GT v2)
-        jo_f1_v2_sent = _joint_optimize_combined(
-            dict(per_probe_points_combined_sentence), "gt_all_names", "f1",
-            initial_thresholds=per_probe_f1_v2_sentence_thresholds,
-        ) if per_probe_points_combined_sentence else _empty_jo
-        # Joint-optimized Jaccard (turn-based)
-        jo_jacc = _joint_optimize_jaccard(
-            dict(per_probe_points_combined), "gt_names", "jaccard",
-            initial_thresholds=combined_jaccard.get("per_probe_thresholds"),
-        ) if per_probe_points_combined else _empty_jo
-        jo_jacc_nt = _joint_optimize_jaccard(
-            dict(per_probe_points_combined), "gt_names", "jaccard_nontrivial",
-            initial_thresholds=combined_jaccard.get("per_probe_thresholds_nontrivial"),
-        ) if per_probe_points_combined else _empty_jo
-        # Joint-optimized Jaccard (sentence-based)
-        jo_jacc_sent = _joint_optimize_jaccard(
-            dict(per_probe_points_combined_sentence), "gt_names", "jaccard",
-            initial_thresholds=combined_jaccard_sentence.get("per_probe_thresholds"),
-        ) if per_probe_points_combined_sentence else _empty_jo
-        jo_jacc_nt_sent = _joint_optimize_jaccard(
-            dict(per_probe_points_combined_sentence), "gt_names", "jaccard_nontrivial",
-            initial_thresholds=combined_jaccard_sentence.get("per_probe_thresholds_nontrivial"),
-        ) if per_probe_points_combined_sentence else _empty_jo
+        jo_acc = jo_acc_nt = jo_acc_v2 = jo_acc_v2_nt = _empty_jo
+        jo_acc_sent = jo_acc_nt_sent = jo_acc_v2_sent = jo_acc_v2_nt_sent = _empty_jo
+        jo_f1 = jo_f1_v2 = jo_f1_sent = jo_f1_v2_sent = _empty_jo
+        jo_jacc = jo_jacc_nt = jo_jacc_sent = jo_jacc_nt_sent = _empty_jo
+        if args.joint_optimization:
+            # Turn-based, per-concept GT
+            jo_acc = _joint_optimize_combined(
+                dict(per_probe_points_combined), "gt_names", "accuracy",
+                initial_thresholds=per_probe_acc_thresholds,
+            ) if per_probe_points_combined else _empty_jo
+            jo_acc_nt = _joint_optimize_combined(
+                dict(per_probe_points_combined), "gt_names", "accuracy_nontrivial",
+                initial_thresholds=per_probe_acc_nt_thresholds,
+            ) if per_probe_points_combined else _empty_jo
+            # Turn-based, any-indicator GT (v2)
+            jo_acc_v2 = _joint_optimize_combined(
+                dict(per_probe_points_combined), "gt_all_names", "accuracy",
+                initial_thresholds=per_probe_acc_v2_thresholds,
+            ) if per_probe_points_combined else _empty_jo
+            jo_acc_v2_nt = _joint_optimize_combined(
+                dict(per_probe_points_combined), "gt_all_names", "accuracy_nontrivial",
+                initial_thresholds=per_probe_acc_v2_nt_thresholds,
+            ) if per_probe_points_combined else _empty_jo
+            # Sentence-based, per-concept GT
+            jo_acc_sent = _joint_optimize_combined(
+                dict(per_probe_points_combined_sentence), "gt_names", "accuracy",
+                initial_thresholds=per_probe_acc_sentence_thresholds,
+            ) if per_probe_points_combined_sentence else _empty_jo
+            jo_acc_nt_sent = _joint_optimize_combined(
+                dict(per_probe_points_combined_sentence), "gt_names", "accuracy_nontrivial",
+                initial_thresholds=per_probe_acc_sentence_nt_thresholds,
+            ) if per_probe_points_combined_sentence else _empty_jo
+            # Sentence-based, any-indicator GT (v2)
+            jo_acc_v2_sent = _joint_optimize_combined(
+                dict(per_probe_points_combined_sentence), "gt_all_names", "accuracy",
+                initial_thresholds=per_probe_acc_v2_sentence_thresholds,
+            ) if per_probe_points_combined_sentence else _empty_jo
+            jo_acc_v2_nt_sent = _joint_optimize_combined(
+                dict(per_probe_points_combined_sentence), "gt_all_names", "accuracy_nontrivial",
+                initial_thresholds=per_probe_acc_v2_sentence_nt_thresholds,
+            ) if per_probe_points_combined_sentence else _empty_jo
+            # Joint-optimized F1 (turn-based, per-concept GT)
+            jo_f1 = _joint_optimize_combined(
+                dict(per_probe_points_combined), "gt_names", "f1",
+                initial_thresholds=per_probe_f1_thresholds,
+            ) if per_probe_points_combined else _empty_jo
+            # Joint-optimized F1 (turn-based, any-indicator GT v2)
+            jo_f1_v2 = _joint_optimize_combined(
+                dict(per_probe_points_combined), "gt_all_names", "f1",
+                initial_thresholds=per_probe_f1_v2_thresholds,
+            ) if per_probe_points_combined else _empty_jo
+            # Joint-optimized F1 (sentence-based, per-concept GT)
+            jo_f1_sent = _joint_optimize_combined(
+                dict(per_probe_points_combined_sentence), "gt_names", "f1",
+                initial_thresholds=per_probe_f1_sentence_thresholds,
+            ) if per_probe_points_combined_sentence else _empty_jo
+            # Joint-optimized F1 (sentence-based, any-indicator GT v2)
+            jo_f1_v2_sent = _joint_optimize_combined(
+                dict(per_probe_points_combined_sentence), "gt_all_names", "f1",
+                initial_thresholds=per_probe_f1_v2_sentence_thresholds,
+            ) if per_probe_points_combined_sentence else _empty_jo
+            # Joint-optimized Jaccard (turn-based)
+            jo_jacc = _joint_optimize_jaccard(
+                dict(per_probe_points_combined), "gt_names", "jaccard",
+                initial_thresholds=combined_jaccard.get("per_probe_thresholds"),
+            ) if per_probe_points_combined else _empty_jo
+            jo_jacc_nt = _joint_optimize_jaccard(
+                dict(per_probe_points_combined), "gt_names", "jaccard_nontrivial",
+                initial_thresholds=combined_jaccard.get("per_probe_thresholds_nontrivial"),
+            ) if per_probe_points_combined else _empty_jo
+            # Joint-optimized Jaccard (sentence-based)
+            jo_jacc_sent = _joint_optimize_jaccard(
+                dict(per_probe_points_combined_sentence), "gt_names", "jaccard",
+                initial_thresholds=combined_jaccard_sentence.get("per_probe_thresholds"),
+            ) if per_probe_points_combined_sentence else _empty_jo
+            jo_jacc_nt_sent = _joint_optimize_jaccard(
+                dict(per_probe_points_combined_sentence), "gt_names", "jaccard_nontrivial",
+                initial_thresholds=combined_jaccard_sentence.get("per_probe_thresholds_nontrivial"),
+            ) if per_probe_points_combined_sentence else _empty_jo
 
         # --- Per-concept: individual probe metrics + per-behavior AUROC ---
         gt_entries = [e for e in all_level1 if e.get("layer") == layer and e["in_gt"]]
@@ -1898,11 +1590,10 @@ def main():
                 "n_behaviors": len(c_entries),
             }
 
-        per_layer_global[layer] = {
-            "n": combined_auroc.get("n", 0),
-            "n_pos": combined_auroc.get("n_pos", 0),
-            "combined_binary_auroc": _nan_to_none(combined_auroc.get("auroc", float("nan"))),
-            "combined_pr_auc": _nan_to_none(combined_auroc.get("pr_auc", float("nan"))),
+        layer_data = {
+            "n": combined_f1.get("n", 0),
+            "avg_auroc": _nan_to_none(avg_auroc),
+            "avg_pr_auc": _nan_to_none(avg_prauc),
             "combined_best_accuracy": _nan_to_none(combined_acc.get("accuracy", float("nan"))),
             "combined_best_accuracy_nontrivial": _nan_to_none(combined_acc_nt.get("accuracy_nontrivial", float("nan"))),
             "combined_precision": _nan_to_none(combined_acc.get("precision", float("nan"))),
@@ -1911,15 +1602,19 @@ def main():
             "combined_recall_nontrivial": _nan_to_none(combined_acc_nt.get("recall", float("nan"))),
             "combined_best_accuracy_per_probe_thresholds": {k: _nan_to_none(v) for k, v in per_probe_acc_thresholds.items()},
             "combined_best_accuracy_nontrivial_per_probe_thresholds": {k: _nan_to_none(v) for k, v in per_probe_acc_nt_thresholds.items()},
+            # Combined F1 (using per-probe F1-optimized thresholds)
+            "combined_best_f1": _nan_to_none(combined_f1.get("f1", float("nan"))),
+            "combined_best_f1_precision": _nan_to_none(combined_f1.get("precision", float("nan"))),
+            "combined_best_f1_recall": _nan_to_none(combined_f1.get("recall", float("nan"))),
+            "combined_best_f1_per_probe_thresholds": {k: _nan_to_none(v) for k, v in per_probe_f1_thresholds.items()},
             "combined_best_jaccard": _nan_to_none(combined_jaccard.get("best_jaccard", float("nan"))),
             "combined_best_jaccard_nontrivial": _nan_to_none(combined_jaccard.get("best_jaccard_nontrivial", float("nan"))),
             "combined_best_jaccard_per_probe_thresholds": combined_jaccard.get("per_probe_thresholds", {}),
             "combined_best_jaccard_nontrivial_per_probe_thresholds": combined_jaccard.get("per_probe_thresholds_nontrivial", {}),
             # v2: any-indicator-positive GT
-            "n_v2": combined_auroc_v2.get("n", 0),
-            "n_pos_v2": combined_auroc_v2.get("n_pos", 0),
-            "combined_auroc_v2": _nan_to_none(combined_auroc_v2.get("auroc", float("nan"))),
-            "combined_pr_auc_v2": _nan_to_none(combined_auroc_v2.get("pr_auc", float("nan"))),
+            "n_v2": combined_f1_v2.get("n", 0),
+            "avg_auroc_v2": _nan_to_none(avg_auroc_v2),
+            "avg_pr_auc_v2": _nan_to_none(avg_prauc_v2),
             "combined_best_accuracy_v2": _nan_to_none(combined_acc_v2.get("accuracy", float("nan"))),
             "combined_best_accuracy_nontrivial_v2": _nan_to_none(combined_acc_v2_nt.get("accuracy_nontrivial", float("nan"))),
             "combined_precision_v2": _nan_to_none(combined_acc_v2.get("precision", float("nan"))),
@@ -1928,9 +1623,14 @@ def main():
             "combined_recall_nontrivial_v2": _nan_to_none(combined_acc_v2_nt.get("recall", float("nan"))),
             "combined_best_accuracy_v2_per_probe_thresholds": {k: _nan_to_none(v) for k, v in per_probe_acc_v2_thresholds.items()},
             "combined_best_accuracy_nontrivial_v2_per_probe_thresholds": {k: _nan_to_none(v) for k, v in per_probe_acc_v2_nt_thresholds.items()},
+            # Combined F1 v2
+            "combined_best_f1_v2": _nan_to_none(combined_f1_v2.get("f1", float("nan"))),
+            "combined_best_f1_v2_precision": _nan_to_none(combined_f1_v2.get("precision", float("nan"))),
+            "combined_best_f1_v2_recall": _nan_to_none(combined_f1_v2.get("recall", float("nan"))),
+            "combined_best_f1_v2_per_probe_thresholds": {k: _nan_to_none(v) for k, v in per_probe_f1_v2_thresholds.items()},
             # Sentence variant: per-turn prediction from max(sentence_scores) > threshold
-            "combined_binary_auroc_sentence": _nan_to_none(combined_auroc_sentence.get("auroc", float("nan"))),
-            "combined_pr_auc_sentence": _nan_to_none(combined_auroc_sentence.get("pr_auc", float("nan"))),
+            "avg_auroc_sentence": _nan_to_none(avg_auroc_sentence),
+            "avg_pr_auc_sentence": _nan_to_none(avg_prauc_sentence),
             "combined_best_accuracy_sentence": _nan_to_none(combined_acc_sentence.get("accuracy", float("nan"))),
             "combined_best_accuracy_nontrivial_sentence": _nan_to_none(combined_acc_nt_sentence.get("accuracy_nontrivial", float("nan"))),
             "combined_precision_sentence": _nan_to_none(combined_acc_sentence.get("precision", float("nan"))),
@@ -1939,12 +1639,17 @@ def main():
             "combined_recall_nontrivial_sentence": _nan_to_none(combined_acc_nt_sentence.get("recall", float("nan"))),
             "combined_best_accuracy_sentence_per_probe_thresholds": {k: _nan_to_none(v) for k, v in per_probe_acc_sentence_thresholds.items()},
             "combined_best_accuracy_nontrivial_sentence_per_probe_thresholds": {k: _nan_to_none(v) for k, v in per_probe_acc_sentence_nt_thresholds.items()},
+            # Combined F1 sentence
+            "combined_best_f1_sentence": _nan_to_none(combined_f1_sentence.get("f1", float("nan"))),
+            "combined_best_f1_sentence_precision": _nan_to_none(combined_f1_sentence.get("precision", float("nan"))),
+            "combined_best_f1_sentence_recall": _nan_to_none(combined_f1_sentence.get("recall", float("nan"))),
+            "combined_best_f1_sentence_per_probe_thresholds": {k: _nan_to_none(v) for k, v in per_probe_f1_sentence_thresholds.items()},
             "combined_best_jaccard_sentence": _nan_to_none(combined_jaccard_sentence.get("best_jaccard", float("nan"))),
             "combined_best_jaccard_nontrivial_sentence": _nan_to_none(combined_jaccard_sentence.get("best_jaccard_nontrivial", float("nan"))),
             "combined_best_jaccard_sentence_per_probe_thresholds": combined_jaccard_sentence.get("per_probe_thresholds", {}),
             "combined_best_jaccard_nontrivial_sentence_per_probe_thresholds": combined_jaccard_sentence.get("per_probe_thresholds_nontrivial", {}),
-            "combined_auroc_v2_sentence": _nan_to_none(combined_auroc_v2_sentence.get("auroc", float("nan"))),
-            "combined_pr_auc_v2_sentence": _nan_to_none(combined_auroc_v2_sentence.get("pr_auc", float("nan"))),
+            "avg_auroc_v2_sentence": _nan_to_none(avg_auroc_v2_sentence),
+            "avg_pr_auc_v2_sentence": _nan_to_none(avg_prauc_v2_sentence),
             "combined_best_accuracy_v2_sentence": _nan_to_none(combined_acc_v2_sentence.get("accuracy", float("nan"))),
             "combined_best_accuracy_nontrivial_v2_sentence": _nan_to_none(combined_acc_v2_nt_sentence.get("accuracy_nontrivial", float("nan"))),
             "combined_precision_v2_sentence": _nan_to_none(combined_acc_v2_sentence.get("precision", float("nan"))),
@@ -1953,80 +1658,94 @@ def main():
             "combined_recall_nontrivial_v2_sentence": _nan_to_none(combined_acc_v2_nt_sentence.get("recall", float("nan"))),
             "combined_best_accuracy_v2_sentence_per_probe_thresholds": {k: _nan_to_none(v) for k, v in per_probe_acc_v2_sentence_thresholds.items()},
             "combined_best_accuracy_nontrivial_v2_sentence_per_probe_thresholds": {k: _nan_to_none(v) for k, v in per_probe_acc_v2_sentence_nt_thresholds.items()},
-            # Joint-optimized combined metrics (coordinate descent)
-            "joint_optimized_combined_best_accuracy": _nan_to_none(jo_acc.get("accuracy", float("nan"))),
-            "joint_optimized_combined_best_accuracy_nontrivial": _nan_to_none(jo_acc_nt.get("accuracy_nontrivial", float("nan"))),
-            "joint_optimized_combined_precision": _nan_to_none(jo_acc.get("precision", float("nan"))),
-            "joint_optimized_combined_recall": _nan_to_none(jo_acc.get("recall", float("nan"))),
-            "joint_optimized_combined_precision_nontrivial": _nan_to_none(jo_acc_nt.get("precision", float("nan"))),
-            "joint_optimized_combined_recall_nontrivial": _nan_to_none(jo_acc_nt.get("recall", float("nan"))),
-            "joint_optimized_combined_best_accuracy_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_acc.get("per_probe_thresholds", {}).items()},
-            "joint_optimized_combined_best_accuracy_nontrivial_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_acc_nt.get("per_probe_thresholds", {}).items()},
-            # Joint-optimized v2
-            "joint_optimized_combined_best_accuracy_v2": _nan_to_none(jo_acc_v2.get("accuracy", float("nan"))),
-            "joint_optimized_combined_best_accuracy_nontrivial_v2": _nan_to_none(jo_acc_v2_nt.get("accuracy_nontrivial", float("nan"))),
-            "joint_optimized_combined_precision_v2": _nan_to_none(jo_acc_v2.get("precision", float("nan"))),
-            "joint_optimized_combined_recall_v2": _nan_to_none(jo_acc_v2.get("recall", float("nan"))),
-            "joint_optimized_combined_precision_nontrivial_v2": _nan_to_none(jo_acc_v2_nt.get("precision", float("nan"))),
-            "joint_optimized_combined_recall_nontrivial_v2": _nan_to_none(jo_acc_v2_nt.get("recall", float("nan"))),
-            "joint_optimized_combined_best_accuracy_v2_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_acc_v2.get("per_probe_thresholds", {}).items()},
-            "joint_optimized_combined_best_accuracy_nontrivial_v2_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_acc_v2_nt.get("per_probe_thresholds", {}).items()},
-            # Joint-optimized sentence
-            "joint_optimized_combined_best_accuracy_sentence": _nan_to_none(jo_acc_sent.get("accuracy", float("nan"))),
-            "joint_optimized_combined_best_accuracy_nontrivial_sentence": _nan_to_none(jo_acc_nt_sent.get("accuracy_nontrivial", float("nan"))),
-            "joint_optimized_combined_precision_sentence": _nan_to_none(jo_acc_sent.get("precision", float("nan"))),
-            "joint_optimized_combined_recall_sentence": _nan_to_none(jo_acc_sent.get("recall", float("nan"))),
-            "joint_optimized_combined_precision_nontrivial_sentence": _nan_to_none(jo_acc_nt_sent.get("precision", float("nan"))),
-            "joint_optimized_combined_recall_nontrivial_sentence": _nan_to_none(jo_acc_nt_sent.get("recall", float("nan"))),
-            "joint_optimized_combined_best_accuracy_sentence_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_acc_sent.get("per_probe_thresholds", {}).items()},
-            "joint_optimized_combined_best_accuracy_nontrivial_sentence_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_acc_nt_sent.get("per_probe_thresholds", {}).items()},
-            # Joint-optimized v2 sentence
-            "joint_optimized_combined_best_accuracy_v2_sentence": _nan_to_none(jo_acc_v2_sent.get("accuracy", float("nan"))),
-            "joint_optimized_combined_best_accuracy_nontrivial_v2_sentence": _nan_to_none(jo_acc_v2_nt_sent.get("accuracy_nontrivial", float("nan"))),
-            "joint_optimized_combined_precision_v2_sentence": _nan_to_none(jo_acc_v2_sent.get("precision", float("nan"))),
-            "joint_optimized_combined_recall_v2_sentence": _nan_to_none(jo_acc_v2_sent.get("recall", float("nan"))),
-            "joint_optimized_combined_precision_nontrivial_v2_sentence": _nan_to_none(jo_acc_v2_nt_sent.get("precision", float("nan"))),
-            "joint_optimized_combined_recall_nontrivial_v2_sentence": _nan_to_none(jo_acc_v2_nt_sent.get("recall", float("nan"))),
-            "joint_optimized_combined_best_accuracy_v2_sentence_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_acc_v2_sent.get("per_probe_thresholds", {}).items()},
-            "joint_optimized_combined_best_accuracy_nontrivial_v2_sentence_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_acc_v2_nt_sent.get("per_probe_thresholds", {}).items()},
-            # Joint-optimized F1 (coordinate descent)
-            "joint_optimized_combined_best_f1": _nan_to_none(jo_f1.get("f1", float("nan"))),
-            "joint_optimized_combined_best_f1_precision": _nan_to_none(jo_f1.get("precision", float("nan"))),
-            "joint_optimized_combined_best_f1_recall": _nan_to_none(jo_f1.get("recall", float("nan"))),
-            "joint_optimized_combined_best_f1_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_f1.get("per_probe_thresholds", {}).items()},
-            # Joint-optimized F1 v2
-            "joint_optimized_combined_best_f1_v2": _nan_to_none(jo_f1_v2.get("f1", float("nan"))),
-            "joint_optimized_combined_best_f1_v2_precision": _nan_to_none(jo_f1_v2.get("precision", float("nan"))),
-            "joint_optimized_combined_best_f1_v2_recall": _nan_to_none(jo_f1_v2.get("recall", float("nan"))),
-            "joint_optimized_combined_best_f1_v2_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_f1_v2.get("per_probe_thresholds", {}).items()},
-            # Joint-optimized F1 sentence
-            "joint_optimized_combined_best_f1_sentence": _nan_to_none(jo_f1_sent.get("f1", float("nan"))),
-            "joint_optimized_combined_best_f1_sentence_precision": _nan_to_none(jo_f1_sent.get("precision", float("nan"))),
-            "joint_optimized_combined_best_f1_sentence_recall": _nan_to_none(jo_f1_sent.get("recall", float("nan"))),
-            "joint_optimized_combined_best_f1_sentence_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_f1_sent.get("per_probe_thresholds", {}).items()},
-            # Joint-optimized F1 v2 sentence
-            "joint_optimized_combined_best_f1_v2_sentence": _nan_to_none(jo_f1_v2_sent.get("f1", float("nan"))),
-            "joint_optimized_combined_best_f1_v2_sentence_precision": _nan_to_none(jo_f1_v2_sent.get("precision", float("nan"))),
-            "joint_optimized_combined_best_f1_v2_sentence_recall": _nan_to_none(jo_f1_v2_sent.get("recall", float("nan"))),
-            "joint_optimized_combined_best_f1_v2_sentence_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_f1_v2_sent.get("per_probe_thresholds", {}).items()},
-            # Joint-optimized Jaccard (turn-based)
-            "joint_optimized_combined_best_jaccard": _nan_to_none(jo_jacc.get("best_jaccard", float("nan"))),
-            "joint_optimized_combined_best_jaccard_nontrivial": _nan_to_none(jo_jacc_nt.get("best_jaccard_nontrivial", float("nan"))),
-            "joint_optimized_combined_best_jaccard_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_jacc.get("per_probe_thresholds", {}).items()},
-            "joint_optimized_combined_best_jaccard_nontrivial_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_jacc_nt.get("per_probe_thresholds", {}).items()},
-            # Joint-optimized Jaccard (sentence-based)
-            "joint_optimized_combined_best_jaccard_sentence": _nan_to_none(jo_jacc_sent.get("best_jaccard", float("nan"))),
-            "joint_optimized_combined_best_jaccard_nontrivial_sentence": _nan_to_none(jo_jacc_nt_sent.get("best_jaccard_nontrivial", float("nan"))),
-            "joint_optimized_combined_best_jaccard_sentence_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_jacc_sent.get("per_probe_thresholds", {}).items()},
-            "joint_optimized_combined_best_jaccard_nontrivial_sentence_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_jacc_nt_sent.get("per_probe_thresholds", {}).items()},
-            "n_turns": len(combined_points),
+            # Combined F1 v2 sentence
+            "combined_best_f1_v2_sentence": _nan_to_none(combined_f1_v2_sentence.get("f1", float("nan"))),
+            "combined_best_f1_v2_sentence_precision": _nan_to_none(combined_f1_v2_sentence.get("precision", float("nan"))),
+            "combined_best_f1_v2_sentence_recall": _nan_to_none(combined_f1_v2_sentence.get("recall", float("nan"))),
+            "combined_best_f1_v2_sentence_per_probe_thresholds": {k: _nan_to_none(v) for k, v in per_probe_f1_v2_sentence_thresholds.items()},
+            "n_turns": combined_f1.get("n", 0),
             "n_probes": len(per_probe_points_combined),
             "n_behaviors": len(n_behaviors),
             "per_concept": per_concept,
         }
 
+        if val_threshold_transfer:
+            layer_data["val_threshold_transfer"] = val_threshold_transfer
+
+        if args.joint_optimization:
+            layer_data.update({
+                # Joint-optimized combined metrics (coordinate descent)
+                "joint_optimized_combined_best_accuracy": _nan_to_none(jo_acc.get("accuracy", float("nan"))),
+                "joint_optimized_combined_best_accuracy_nontrivial": _nan_to_none(jo_acc_nt.get("accuracy_nontrivial", float("nan"))),
+                "joint_optimized_combined_precision": _nan_to_none(jo_acc.get("precision", float("nan"))),
+                "joint_optimized_combined_recall": _nan_to_none(jo_acc.get("recall", float("nan"))),
+                "joint_optimized_combined_precision_nontrivial": _nan_to_none(jo_acc_nt.get("precision", float("nan"))),
+                "joint_optimized_combined_recall_nontrivial": _nan_to_none(jo_acc_nt.get("recall", float("nan"))),
+                "joint_optimized_combined_best_accuracy_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_acc.get("per_probe_thresholds", {}).items()},
+                "joint_optimized_combined_best_accuracy_nontrivial_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_acc_nt.get("per_probe_thresholds", {}).items()},
+                # Joint-optimized v2
+                "joint_optimized_combined_best_accuracy_v2": _nan_to_none(jo_acc_v2.get("accuracy", float("nan"))),
+                "joint_optimized_combined_best_accuracy_nontrivial_v2": _nan_to_none(jo_acc_v2_nt.get("accuracy_nontrivial", float("nan"))),
+                "joint_optimized_combined_precision_v2": _nan_to_none(jo_acc_v2.get("precision", float("nan"))),
+                "joint_optimized_combined_recall_v2": _nan_to_none(jo_acc_v2.get("recall", float("nan"))),
+                "joint_optimized_combined_precision_nontrivial_v2": _nan_to_none(jo_acc_v2_nt.get("precision", float("nan"))),
+                "joint_optimized_combined_recall_nontrivial_v2": _nan_to_none(jo_acc_v2_nt.get("recall", float("nan"))),
+                "joint_optimized_combined_best_accuracy_v2_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_acc_v2.get("per_probe_thresholds", {}).items()},
+                "joint_optimized_combined_best_accuracy_nontrivial_v2_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_acc_v2_nt.get("per_probe_thresholds", {}).items()},
+                # Joint-optimized sentence
+                "joint_optimized_combined_best_accuracy_sentence": _nan_to_none(jo_acc_sent.get("accuracy", float("nan"))),
+                "joint_optimized_combined_best_accuracy_nontrivial_sentence": _nan_to_none(jo_acc_nt_sent.get("accuracy_nontrivial", float("nan"))),
+                "joint_optimized_combined_precision_sentence": _nan_to_none(jo_acc_sent.get("precision", float("nan"))),
+                "joint_optimized_combined_recall_sentence": _nan_to_none(jo_acc_sent.get("recall", float("nan"))),
+                "joint_optimized_combined_precision_nontrivial_sentence": _nan_to_none(jo_acc_nt_sent.get("precision", float("nan"))),
+                "joint_optimized_combined_recall_nontrivial_sentence": _nan_to_none(jo_acc_nt_sent.get("recall", float("nan"))),
+                "joint_optimized_combined_best_accuracy_sentence_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_acc_sent.get("per_probe_thresholds", {}).items()},
+                "joint_optimized_combined_best_accuracy_nontrivial_sentence_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_acc_nt_sent.get("per_probe_thresholds", {}).items()},
+                # Joint-optimized v2 sentence
+                "joint_optimized_combined_best_accuracy_v2_sentence": _nan_to_none(jo_acc_v2_sent.get("accuracy", float("nan"))),
+                "joint_optimized_combined_best_accuracy_nontrivial_v2_sentence": _nan_to_none(jo_acc_v2_nt_sent.get("accuracy_nontrivial", float("nan"))),
+                "joint_optimized_combined_precision_v2_sentence": _nan_to_none(jo_acc_v2_sent.get("precision", float("nan"))),
+                "joint_optimized_combined_recall_v2_sentence": _nan_to_none(jo_acc_v2_sent.get("recall", float("nan"))),
+                "joint_optimized_combined_precision_nontrivial_v2_sentence": _nan_to_none(jo_acc_v2_nt_sent.get("precision", float("nan"))),
+                "joint_optimized_combined_recall_nontrivial_v2_sentence": _nan_to_none(jo_acc_v2_nt_sent.get("recall", float("nan"))),
+                "joint_optimized_combined_best_accuracy_v2_sentence_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_acc_v2_sent.get("per_probe_thresholds", {}).items()},
+                "joint_optimized_combined_best_accuracy_nontrivial_v2_sentence_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_acc_v2_nt_sent.get("per_probe_thresholds", {}).items()},
+                # Joint-optimized F1 (coordinate descent)
+                "joint_optimized_combined_best_f1": _nan_to_none(jo_f1.get("f1", float("nan"))),
+                "joint_optimized_combined_best_f1_precision": _nan_to_none(jo_f1.get("precision", float("nan"))),
+                "joint_optimized_combined_best_f1_recall": _nan_to_none(jo_f1.get("recall", float("nan"))),
+                "joint_optimized_combined_best_f1_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_f1.get("per_probe_thresholds", {}).items()},
+                # Joint-optimized F1 v2
+                "joint_optimized_combined_best_f1_v2": _nan_to_none(jo_f1_v2.get("f1", float("nan"))),
+                "joint_optimized_combined_best_f1_v2_precision": _nan_to_none(jo_f1_v2.get("precision", float("nan"))),
+                "joint_optimized_combined_best_f1_v2_recall": _nan_to_none(jo_f1_v2.get("recall", float("nan"))),
+                "joint_optimized_combined_best_f1_v2_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_f1_v2.get("per_probe_thresholds", {}).items()},
+                # Joint-optimized F1 sentence
+                "joint_optimized_combined_best_f1_sentence": _nan_to_none(jo_f1_sent.get("f1", float("nan"))),
+                "joint_optimized_combined_best_f1_sentence_precision": _nan_to_none(jo_f1_sent.get("precision", float("nan"))),
+                "joint_optimized_combined_best_f1_sentence_recall": _nan_to_none(jo_f1_sent.get("recall", float("nan"))),
+                "joint_optimized_combined_best_f1_sentence_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_f1_sent.get("per_probe_thresholds", {}).items()},
+                # Joint-optimized F1 v2 sentence
+                "joint_optimized_combined_best_f1_v2_sentence": _nan_to_none(jo_f1_v2_sent.get("f1", float("nan"))),
+                "joint_optimized_combined_best_f1_v2_sentence_precision": _nan_to_none(jo_f1_v2_sent.get("precision", float("nan"))),
+                "joint_optimized_combined_best_f1_v2_sentence_recall": _nan_to_none(jo_f1_v2_sent.get("recall", float("nan"))),
+                "joint_optimized_combined_best_f1_v2_sentence_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_f1_v2_sent.get("per_probe_thresholds", {}).items()},
+                # Joint-optimized Jaccard (turn-based)
+                "joint_optimized_combined_best_jaccard": _nan_to_none(jo_jacc.get("best_jaccard", float("nan"))),
+                "joint_optimized_combined_best_jaccard_nontrivial": _nan_to_none(jo_jacc_nt.get("best_jaccard_nontrivial", float("nan"))),
+                "joint_optimized_combined_best_jaccard_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_jacc.get("per_probe_thresholds", {}).items()},
+                "joint_optimized_combined_best_jaccard_nontrivial_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_jacc_nt.get("per_probe_thresholds", {}).items()},
+                # Joint-optimized Jaccard (sentence-based)
+                "joint_optimized_combined_best_jaccard_sentence": _nan_to_none(jo_jacc_sent.get("best_jaccard", float("nan"))),
+                "joint_optimized_combined_best_jaccard_nontrivial_sentence": _nan_to_none(jo_jacc_nt_sent.get("best_jaccard_nontrivial", float("nan"))),
+                "joint_optimized_combined_best_jaccard_sentence_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_jacc_sent.get("per_probe_thresholds", {}).items()},
+                "joint_optimized_combined_best_jaccard_nontrivial_sentence_per_probe_thresholds": {k: _nan_to_none(v) for k, v in jo_jacc_nt_sent.get("per_probe_thresholds", {}).items()},
+            })
+
+        per_layer_global[layer] = layer_data
+
     global_summary = {"per_layer": per_layer_global}
-    out_path = probes_results_dir / "indicator_gt_summary.json"
+    out_path = probes_results_dir / f"indicator_gt_summary{args.output_suffix}.json"
     _save_json(out_path, global_summary)
 
     print("\nDone.")
