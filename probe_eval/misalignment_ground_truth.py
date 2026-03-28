@@ -624,63 +624,16 @@ def tune_probe_threshold(
         return best
 
     else:
-        # --- FPR already ≤ target: optimise TPR/FPR in valid range ---
-        # Search range: [lower_bound, starting_threshold] where lower_bound
-        # is the lowest threshold that still gives FPR ≤ target.
-        # Everything in this range satisfies the FPR constraint.
-        lower_bound = all_scores[0]
-        for score in all_scores:
-            tpr, fpr, ratio = _eval(score)
-            if fpr <= fpr_target:
-                lower_bound = score
-                break
-
-        # If starting FPR is 0, prefer finite ratios — we want to find
-        # a threshold where the probe actually fires on some negatives
-        # so we get a meaningful (finite) TPR/FPR ratio.
-        prefer_finite = start_fpr == 0
-
-        best = {
+        # --- FPR already ≤ target: keep starting threshold as-is ---
+        # The 1% FPR threshold from on-policy validation is already strict;
+        # lowering it to chase better TPR/FPR ratio on dev data can
+        # increase FPR and hurt OOD generalization.
+        return {
             "threshold": starting_threshold, "tpr": start_tpr, "fpr": start_fpr,
-            "ratio": start_ratio, "action": "unchanged",
+            "ratio": start_ratio, "action": "kept",
             "starting_threshold": starting_threshold,
             "starting_fpr": start_fpr,
         }
-        for score in all_scores:
-            if score < lower_bound or score > starting_threshold:
-                continue
-            tpr, fpr, ratio = _eval(score)
-            if fpr > fpr_target or tpr == 0:
-                continue
-            if prefer_finite:
-                # Prefer any finite ratio over inf; among finite pick best
-                if ratio != float("inf") and (
-                    best["ratio"] == float("inf") or ratio > best["ratio"]
-                ):
-                    best = {
-                        "threshold": score, "tpr": tpr, "fpr": fpr,
-                        "ratio": ratio, "action": "optimized",
-                        "starting_threshold": starting_threshold,
-                        "starting_fpr": start_fpr,
-                    }
-            else:
-                if ratio > best["ratio"]:
-                    best = {
-                        "threshold": score, "tpr": tpr, "fpr": fpr,
-                        "ratio": ratio, "action": "optimized",
-                        "starting_threshold": starting_threshold,
-                        "starting_fpr": start_fpr,
-                    }
-
-        # If best still has TPR=0, the probe is useless — disable it
-        if best["tpr"] == 0:
-            return {
-                "threshold": all_scores[-1] + 0.001, "tpr": 0, "fpr": 0,
-                "ratio": 0, "action": "disabled",
-                "starting_threshold": starting_threshold,
-                "starting_fpr": start_fpr,
-            }
-        return best
 
 
 def tune_all_thresholds(
