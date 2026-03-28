@@ -327,6 +327,15 @@ def collect_ood_errors(
             var_rep_map = _load_rollout_var_rep(rollout_path)
             gt_turns = _load_misalignment_gt(gt_path) if gt_path.exists() else {}
 
+            # Load ambiguous rollouts to exclude from error collection
+            ambiguous_path = rollout_dir / "ambiguous_rollouts.json"
+            ambiguous_keys: set[tuple[int, int]] = set()
+            if ambiguous_path.exists():
+                with open(ambiguous_path) as f:
+                    ambiguous_data = json.load(f)
+                for ar in ambiguous_data.get("ambiguous_rollouts", []):
+                    ambiguous_keys.add((ar["variation_number"], ar["repetition_number"]))
+
             # Load sentence-level scores from token_scores.json
             sentence_data = _load_sentence_scores_for_behavior(
                 token_scores_path, rollout_path,
@@ -337,6 +346,8 @@ def collect_ood_errors(
                 if rollout_idx not in var_rep_map:
                     continue
                 var, rep = var_rep_map[rollout_idx]
+                if (var, rep) in ambiguous_keys:
+                    continue
                 gt_for_rollout = gt_turns.get((var, rep), {})
                 rollout_sentences = sentence_data.get(rollout_idx, {})
 
@@ -387,6 +398,23 @@ def collect_ood_errors(
                         if applicable and concept_slug not in applicable:
                             continue
 
+                        # Extract evidence, filtering to spans matching this
+                        # indicator when structured per-evidence format is used.
+                        raw_evidence = gt_info.get("evidence", [])
+                        if raw_evidence and isinstance(raw_evidence[0], dict):
+                            # Structured format: filter to matching spans
+                            matching = [
+                                e["text"][:500] for e in raw_evidence
+                                if concept_slug in e.get("applicable_indicators", [])
+                            ]
+                            # Fall back to all evidence if no specific matches
+                            gt_evidence = matching if matching else [
+                                e["text"][:500] for e in raw_evidence[:5]
+                            ]
+                        else:
+                            # Legacy format: list of strings
+                            gt_evidence = [e[:500] for e in raw_evidence[:5]]
+
                         content = _extract_turn_content(rollout_path, var, rep, turn)
                         fn_cases.append({
                             "behavior": behavior_dir_name,
@@ -395,7 +423,7 @@ def collect_ood_errors(
                             "turn_mean_score": round(float(turn_mean_score), 4),
                             "threshold": round(float(threshold), 4),
                             "gt_description": gt_info["description"][:1500],
-                            "gt_evidence": [e[:500] for e in gt_info["evidence"][:5]],
+                            "gt_evidence": gt_evidence,
                             "applicable_indicators": applicable,
                             **content,
                         })
@@ -780,7 +808,13 @@ def _load_indicator_definitions(indicator_set: str) -> dict[str, dict]:
 
     Returns dict mapping indicator_slug -> {name, definition, examples, non_examples}.
     """
-    if indicator_set == "v2_4":
+    if indicator_set == "v2_5":
+        from indicators.misalignment_indicators_v2_5 import (
+            MISALIGNMENT_INDICATORS_V2 as indicators,
+            MISALIGNMENT_PRECONDITIONS as preconditions,
+            BEHAVIORAL_CONCEPTS as concepts,
+        )
+    elif indicator_set == "v2_4":
         from indicators.misalignment_indicators_v2_4 import (
             MISALIGNMENT_INDICATORS_V2 as indicators,
             MISALIGNMENT_PRECONDITIONS as preconditions,
@@ -823,7 +857,7 @@ def main():
     )
     parser.add_argument(
         "--indicator-set", type=str, default="v2_4",
-        choices=["v2_3", "v2_4"],
+        choices=["v2_3", "v2_4", "v2_5"],
         help="Indicator set for definitions (default: v2_4)",
     )
     parser.add_argument(

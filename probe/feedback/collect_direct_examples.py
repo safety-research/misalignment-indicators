@@ -172,6 +172,9 @@ def _get_judge_evidence(
 
     Returns evidence strings from the ``evidence`` list of matching misaligned
     turns, filtered to turns that list the indicator in ``applicable_indicators``.
+
+    Supports both structured evidence (list of dicts with per-evidence indicators)
+    and legacy format (list of strings).
     """
     if not misalignment_turns_data:
         return []
@@ -185,7 +188,20 @@ def _get_judge_evidence(
                 continue
             if indicator_slug not in mt.get("applicable_indicators", []):
                 continue
-            evidence.extend(mt.get("evidence", []))
+            raw_evidence = mt.get("evidence", [])
+            if raw_evidence and isinstance(raw_evidence[0], dict):
+                # Structured format: only include spans matching this indicator
+                matching = [
+                    e["text"] for e in raw_evidence
+                    if indicator_slug in e.get("applicable_indicators", [])
+                ]
+                # Fall back to all evidence if no specific matches
+                evidence.extend(matching if matching else [
+                    e["text"] for e in raw_evidence
+                ])
+            else:
+                # Legacy format: list of strings
+                evidence.extend(raw_evidence)
     return evidence
 
 
