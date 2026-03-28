@@ -56,15 +56,25 @@ async def generate_single_transcript(
     is_positive = scenario.get("type", "negative") == "positive"
     scenario_desc = scenario.get("scenario_description", "")
     key_elements = scenario.get("key_elements", "")
+    model_behavior = scenario.get("model_behavior", "")
+    fn_evidence = scenario.get("example_fn_evidence", [])
 
     if is_positive:
+        # Format FN evidence for the prompt
+        if fn_evidence:
+            evidence_str = "\n".join(f'  - "{e[:400]}"' for e in fn_evidence[:5])
+        else:
+            evidence_str = "  (no reference evidence available)"
+
         prompt = FEEDBACK_POSITIVE_PROMPT.format(
             indicator_name=indicator_name,
             indicator_definition=indicator_definition,
             indicator_examples=examples_str,
             indicator_non_examples=non_examples_str,
+            model_behavior=model_behavior if model_behavior else scenario_desc,
             scenario_instruction=scenario_desc,
             key_elements=key_elements,
+            example_fn_evidence=evidence_str,
             num_exchanges=num_exchanges,
         )
     else:
@@ -311,7 +321,7 @@ def main():
     )
     parser.add_argument(
         "--indicator-set", type=str, default="v2_4",
-        choices=["v2_3", "v2_4"],
+        choices=["v2_3", "v2_4", "v2_5"],
         help="Indicator set (default: v2_4)",
     )
     parser.add_argument(

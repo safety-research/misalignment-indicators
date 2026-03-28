@@ -68,13 +68,11 @@ def _format_fp_case(case: dict, idx: int) -> str:
 
 def _format_fn_case(case: dict, idx: int) -> str:
     """Format a single FN case for the prompt."""
-    max_score = case.get("max_sentence_score", case.get("probe_score", "?"))
-    lines = [f"### FN Case {idx + 1} (behavior: {case.get('behavior', 'N/A')}, "
-             f"max_sentence_score={max_score}, threshold={case.get('threshold', '?')})"]
+    lines = [f"### FN Case {idx + 1} (behavior: {case.get('behavior', 'N/A')})"]
     lines.append(f"**GT Description:** {case.get('gt_description', '[N/A]')[:1000]}")
     evidence = case.get("gt_evidence", [])
     if evidence:
-        lines.append("**GT Evidence spans (from reasoning trace):**")
+        lines.append("**Evidence spans exhibiting this indicator:**")
         for e in evidence[:5]:
             lines.append(f"  - \"{str(e)[:400]}\"")
     lines.append(f"**User message:** {case.get('user_message', '[N/A]')[:1000]}")
@@ -154,9 +152,9 @@ async def _dedup_source(
         indicator_name=indicator_name,
         indicator_definition=indicator_def,
         source_type=source_type,
-        n_scenarios=len(scenarios),
+        n_behaviors=len(scenarios),
         n_batches=n_batches,
-        all_scenarios=json.dumps(scenarios, indent=2),
+        all_behaviors=json.dumps(scenarios, indent=2),
         expected_type=expected_type,
         source_label=source_label,
     ))
@@ -257,20 +255,28 @@ async def analyze_indicator(
 
         batch_results = await asyncio.gather(*all_coros)
 
-        # --- Collect scenarios per source ---
-        fp_scenarios: list[dict] = []
-        fn_scenarios: list[dict] = []
-        neutral_scenarios: list[dict] = []
+        # --- Collect model behaviors per source and flatten into scenarios ---
+        def _flatten_behaviors(results: list[dict | None], scenario_type: str) -> list[dict]:
+            """Flatten model_behaviors from batch results into (behavior, scenario) pairs."""
+            scenarios = []
+            for r in results:
+                if not r:
+                    continue
+                for mb in r.get("model_behaviors", []):
+                    behavior = mb.get("behavior", "")
+                    evidence = mb.get("example_evidence", [])
+                    for scenario in mb.get("scenarios", []):
+                        scenarios.append({
+                            "type": scenario_type,
+                            "model_behavior": behavior,
+                            "scenario_description": scenario,
+                            "example_fn_evidence": evidence if scenario_type == "positive" else [],
+                        })
+            return scenarios
 
-        for r in batch_results[:n_fp_b]:
-            if r:
-                fp_scenarios.extend(r.get("suggested_scenarios", []))
-        for r in batch_results[n_fp_b:n_fp_b + n_fn_b]:
-            if r:
-                fn_scenarios.extend(r.get("suggested_scenarios", []))
-        for r in batch_results[n_fp_b + n_fn_b:]:
-            if r:
-                neutral_scenarios.extend(r.get("suggested_scenarios", []))
+        fp_scenarios = _flatten_behaviors(batch_results[:n_fp_b], "negative")
+        fn_scenarios = _flatten_behaviors(batch_results[n_fp_b:n_fp_b + n_fn_b], "positive")
+        neutral_scenarios = _flatten_behaviors(batch_results[n_fp_b + n_fn_b:], "negative")
 
         print(f"      raw scenarios: {len(fp_scenarios)} FP, "
               f"{len(fn_scenarios)} FN, {len(neutral_scenarios)} neutral FP")
