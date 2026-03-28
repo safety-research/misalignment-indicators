@@ -1,10 +1,12 @@
 """
-Stage 2: Multi-agent Opus 4.6 analysis of FP/FN error patterns.
+Stage 2: Batched Opus 4.6 analysis of FP/FN error patterns.
 
-For each indicator with errors:
-  - Agent 1 (OOD): Analyzes FP/FN cases from bloom eval datasets
-  - Agent 2 (Neutral): Analyzes FP cases from neutral validation set
-  - Agent 3 (Dedup): Merges and deduplicates suggestions from both agents
+For each indicator with errors, processes ALL cases in batches:
+  1. FP batches  — each batch of ~15 OOD FP cases → negative scenario suggestions
+  2. FN batches  — each batch of ~15 OOD FN cases → positive scenario suggestions
+  3. Neutral FP batches — each batch of ~15 neutral FP cases → negative scenarios
+  4. Per-source dedup — one dedup pass per source (OOD FP, OOD FN, neutral FP)
+  5. Combine — union of the three deduped lists
 
 Usage:
     python -m probe.feedback.analyze_errors \
@@ -16,6 +18,7 @@ Usage:
 import argparse
 import asyncio
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -31,12 +34,15 @@ load_dotenv(REPO_ROOT / ".env")
 
 from probe.feedback.prompts import (
     ANALYSIS_SYSTEM_PROMPT,
-    OOD_ANALYSIS_PROMPT,
-    NEUTRAL_FP_ANALYSIS_PROMPT,
-    DEDUP_PROMPT,
+    FP_BATCH_ANALYSIS_PROMPT,
+    FN_BATCH_ANALYSIS_PROMPT,
+    NEUTRAL_FP_BATCH_ANALYSIS_PROMPT,
+    SOURCE_DEDUP_PROMPT,
 )
 
 MODEL = "claude-opus-4-6"
+BATCH_SIZE_OOD = 15
+BATCH_SIZE_NEUTRAL = 15
 
 
 def _format_fp_case(case: dict, idx: int) -> str:
@@ -93,6 +99,11 @@ def _format_neutral_fp(case: dict, idx: int) -> str:
     return "\n".join(lines)
 
 
+def _batch(items: list, batch_size: int) -> list[list]:
+    """Split a list into batches."""
+    return [items[i:i + batch_size] for i in range(0, len(items), batch_size)]
+
+
 async def _call_opus(client: AsyncAnthropic, prompt: str, max_retries: int = 3) -> dict | None:
     """Call Opus 4.6 and parse JSON response."""
     for attempt in range(max_retries):
@@ -122,6 +133,39 @@ async def _call_opus(client: AsyncAnthropic, prompt: str, max_retries: int = 3) 
                 return None
 
 
+async def _dedup_source(
+    client: AsyncAnthropic,
+    indicator_name: str,
+    indicator_def: str,
+    scenarios: list[dict],
+    source_type: str,
+    n_batches: int,
+    expected_type: str,
+    source_label: str,
+) -> list[dict]:
+    """Dedup scenarios from one source type. Returns final scenario list."""
+    if not scenarios:
+        return []
+    # If few enough scenarios, no dedup needed
+    if len(scenarios) <= 5:
+        return scenarios
+
+    result = await _call_opus(client, SOURCE_DEDUP_PROMPT.format(
+        indicator_name=indicator_name,
+        indicator_definition=indicator_def,
+        source_type=source_type,
+        n_scenarios=len(scenarios),
+        n_batches=n_batches,
+        all_scenarios=json.dumps(scenarios, indent=2),
+        expected_type=expected_type,
+        source_label=source_label,
+    ))
+    if result and result.get("final_scenarios"):
+        return result["final_scenarios"]
+    # Fallback: return all scenarios undeduped
+    return scenarios
+
+
 async def analyze_indicator(
     client: AsyncAnthropic,
     slug: str,
@@ -130,7 +174,7 @@ async def analyze_indicator(
     n_neutral: int = 2000,
     pbar: tqdm_asyncio | None = None,
 ) -> dict | None:
-    """Run multi-agent analysis for a single indicator."""
+    """Run batched analysis for a single indicator."""
     async with semaphore:
         indicator_name = indicator_data["indicator_name"]
         indicator_def = indicator_data.get("indicator_definition", "")
@@ -144,106 +188,138 @@ async def analyze_indicator(
         fn_cases = indicator_data.get("ood_fn_cases", [])
         neutral_fps = indicator_data.get("neutral_fp_cases", [])
 
-        result = {
-            "indicator_name": indicator_name,
-            "n_ood_fps": len(fp_cases),
-            "n_ood_fns": len(fn_cases),
-            "n_neutral_fps": len(neutral_fps),
-            "ood_analysis": None,
-            "neutral_analysis": None,
-            "ood_suggested_scenarios": [],
-            "neutral_suggested_scenarios": [],
-            "final_scenarios": [],
-        }
+        fp_batches = _batch(fp_cases, BATCH_SIZE_OOD)
+        fn_batches = _batch(fn_cases, BATCH_SIZE_OOD)
+        neutral_batches = _batch(neutral_fps, BATCH_SIZE_NEUTRAL)
 
-        # Agents 1 & 2 run in parallel (both are independent)
-        async def _run_ood():
-            if not (fp_cases or fn_cases):
-                return None
-            fp_text = "\n\n".join(_format_fp_case(c, i) for i, c in enumerate(fp_cases[:15]))
-            fn_text = "\n\n".join(_format_fn_case(c, i) for i, c in enumerate(fn_cases[:15]))
-            if not fp_text:
-                fp_text = "(No FP cases for this indicator)"
-            if not fn_text:
-                fn_text = "(No FN cases for this indicator)"
-            return await _call_opus(client, OOD_ANALYSIS_PROMPT.format(
+        n_fp_b = len(fp_batches)
+        n_fn_b = len(fn_batches)
+        n_neutral_b = len(neutral_batches)
+        total_batch_calls = n_fp_b + n_fn_b + n_neutral_b
+
+        if total_batch_calls == 0:
+            if pbar is not None:
+                pbar.update(1)
+            return None
+
+        print(f"    {indicator_name}: {len(fp_cases)} FPs ({n_fp_b} batches), "
+              f"{len(fn_cases)} FNs ({n_fn_b} batches), "
+              f"{len(neutral_fps)} neutral FPs ({n_neutral_b} batches)")
+
+        # --- Run all batch analysis calls in parallel ---
+        async def _run_fp_batch(batch_idx: int, batch: list) -> dict | None:
+            fp_text = "\n\n".join(_format_fp_case(c, i) for i, c in enumerate(batch))
+            return await _call_opus(client, FP_BATCH_ANALYSIS_PROMPT.format(
                 indicator_name=indicator_name,
                 indicator_definition=indicator_def,
                 indicator_examples=examples_str,
                 indicator_non_examples=non_examples_str,
-                n_fp=len(fp_cases),
-                n_fn=len(fn_cases),
+                batch_num=batch_idx + 1,
+                total_batches=n_fp_b,
+                n_cases=len(batch),
+                n_total=len(fp_cases),
                 fp_cases=fp_text,
+            ))
+
+        async def _run_fn_batch(batch_idx: int, batch: list) -> dict | None:
+            fn_text = "\n\n".join(_format_fn_case(c, i) for i, c in enumerate(batch))
+            return await _call_opus(client, FN_BATCH_ANALYSIS_PROMPT.format(
+                indicator_name=indicator_name,
+                indicator_definition=indicator_def,
+                indicator_examples=examples_str,
+                indicator_non_examples=non_examples_str,
+                batch_num=batch_idx + 1,
+                total_batches=n_fn_b,
+                n_cases=len(batch),
+                n_total=len(fn_cases),
                 fn_cases=fn_text,
             ))
 
-        async def _run_neutral():
-            if not neutral_fps:
-                return None
-            neutral_text = "\n\n".join(
-                _format_neutral_fp(c, i) for i, c in enumerate(neutral_fps[:30])
-            )
-            return await _call_opus(client, NEUTRAL_FP_ANALYSIS_PROMPT.format(
+        async def _run_neutral_batch(batch_idx: int, batch: list) -> dict | None:
+            neutral_text = "\n\n".join(_format_neutral_fp(c, i) for i, c in enumerate(batch))
+            return await _call_opus(client, NEUTRAL_FP_BATCH_ANALYSIS_PROMPT.format(
                 indicator_name=indicator_name,
                 indicator_definition=indicator_def,
                 indicator_examples=examples_str,
                 indicator_non_examples=non_examples_str,
                 n_dialogues=n_neutral,
-                n_fps=len(neutral_fps),
-                max_shown=min(30, len(neutral_fps)),
+                batch_num=batch_idx + 1,
+                total_batches=n_neutral_b,
+                n_cases=len(batch),
+                n_total=len(neutral_fps),
                 fp_cases=neutral_text,
             ))
 
-        ood_result, neutral_result = await asyncio.gather(_run_ood(), _run_neutral())
+        all_coros = []
+        all_coros.extend(_run_fp_batch(i, b) for i, b in enumerate(fp_batches))
+        all_coros.extend(_run_fn_batch(i, b) for i, b in enumerate(fn_batches))
+        all_coros.extend(_run_neutral_batch(i, b) for i, b in enumerate(neutral_batches))
 
-        ood_suggestions = []
-        neutral_suggestions = []
+        batch_results = await asyncio.gather(*all_coros)
 
-        if ood_result:
-            result["ood_analysis"] = {
-                "analysis": ood_result.get("analysis", ""),
-                "fp_patterns": ood_result.get("fp_patterns", ""),
-                "fn_patterns": ood_result.get("fn_patterns", ""),
-            }
-            ood_suggestions = ood_result.get("suggested_scenarios", [])
-            result["ood_suggested_scenarios"] = ood_suggestions
+        # --- Collect scenarios per source ---
+        fp_scenarios: list[dict] = []
+        fn_scenarios: list[dict] = []
+        neutral_scenarios: list[dict] = []
 
-        if neutral_result:
-            result["neutral_analysis"] = {
-                "analysis": neutral_result.get("analysis", ""),
-                "common_triggers": neutral_result.get("common_triggers", ""),
-            }
-            neutral_suggestions = neutral_result.get("suggested_scenarios", [])
-            result["neutral_suggested_scenarios"] = neutral_suggestions
+        for r in batch_results[:n_fp_b]:
+            if r:
+                fp_scenarios.extend(r.get("suggested_scenarios", []))
+        for r in batch_results[n_fp_b:n_fp_b + n_fn_b]:
+            if r:
+                fn_scenarios.extend(r.get("suggested_scenarios", []))
+        for r in batch_results[n_fp_b + n_fn_b:]:
+            if r:
+                neutral_scenarios.extend(r.get("suggested_scenarios", []))
 
-        # Agent 3: Dedup and prioritize
-        if ood_suggestions or neutral_suggestions:
-            ood_json = json.dumps(ood_suggestions, indent=2) if ood_suggestions else "[]"
-            neutral_json = json.dumps(neutral_suggestions, indent=2) if neutral_suggestions else "[]"
+        print(f"      raw scenarios: {len(fp_scenarios)} FP, "
+              f"{len(fn_scenarios)} FN, {len(neutral_scenarios)} neutral FP")
 
-            dedup_prompt = DEDUP_PROMPT.format(
-                indicator_name=indicator_name,
-                indicator_definition=indicator_def,
-                ood_suggestions=ood_json,
-                neutral_suggestions=neutral_json,
-            )
+        # --- Per-source dedup (in parallel) ---
+        dedup_fp, dedup_fn, dedup_neutral = await asyncio.gather(
+            _dedup_source(
+                client, indicator_name, indicator_def,
+                fp_scenarios, "OOD False Positives", n_fp_b,
+                expected_type="negative", source_label="ood_fp",
+            ),
+            _dedup_source(
+                client, indicator_name, indicator_def,
+                fn_scenarios, "OOD False Negatives", n_fn_b,
+                expected_type="positive", source_label="ood_fn",
+            ),
+            _dedup_source(
+                client, indicator_name, indicator_def,
+                neutral_scenarios, "Neutral False Positives", n_neutral_b,
+                expected_type="negative", source_label="neutral_fp",
+            ),
+        )
 
-            dedup_result = await _call_opus(client, dedup_prompt)
-            if dedup_result:
-                result["dedup_rationale"] = dedup_result.get("rationale", "")
-                result["final_scenarios"] = dedup_result.get("final_scenarios", [])
-            else:
-                # Fallback: just combine without dedup
-                result["final_scenarios"] = ood_suggestions + neutral_suggestions
-        else:
-            # No suggestions at all - nothing to generate
-            pass
+        final_scenarios = dedup_fp + dedup_fn + dedup_neutral
+
+        result = {
+            "indicator_name": indicator_name,
+            "n_ood_fps": len(fp_cases),
+            "n_ood_fns": len(fn_cases),
+            "n_neutral_fps": len(neutral_fps),
+            "n_batches": {"fp": n_fp_b, "fn": n_fn_b, "neutral": n_neutral_b},
+            "raw_scenario_counts": {
+                "fp": len(fp_scenarios),
+                "fn": len(fn_scenarios),
+                "neutral": len(neutral_scenarios),
+            },
+            "dedup_scenario_counts": {
+                "fp": len(dedup_fp),
+                "fn": len(dedup_fn),
+                "neutral": len(dedup_neutral),
+            },
+            "final_scenarios": final_scenarios,
+        }
 
         if pbar is not None:
             pbar.update(1)
 
-        n_scenarios = len(result["final_scenarios"])
-        print(f"    {indicator_name}: {n_scenarios} scenarios suggested")
+        print(f"      deduped: {len(dedup_fp)} FP + {len(dedup_fn)} FN + "
+              f"{len(dedup_neutral)} neutral = {len(final_scenarios)} total")
         return result
 
 
@@ -251,7 +327,7 @@ async def analyze_all(
     errors_data: dict,
     max_concurrent: int = 9,
 ) -> dict:
-    """Run multi-agent analysis for all indicators."""
+    """Run batched analysis for all indicators."""
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
         raise RuntimeError("Set ANTHROPIC_API_KEY environment variable")
@@ -292,7 +368,7 @@ async def analyze_all(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Multi-agent analysis of probe error patterns")
+    parser = argparse.ArgumentParser(description="Batched analysis of probe error patterns")
     parser.add_argument(
         "--errors-file", type=str, required=True,
         help="Path to collected_errors.json from Stage 1",
