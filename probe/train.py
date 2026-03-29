@@ -390,15 +390,22 @@ def _extract_val_sample_activations(
     template_kwargs: dict[str, Any] = {"clear_thinking": False}
     results: list[ValSampleActivations] = []
 
+    n_skipped = 0
     for i in trange(len(val_samples), desc="Extracting val sample activations"):
         sample = val_samples[i]
 
-        toks = TokenizedDataset.from_dialogue_list(
-            dialogues=[sample.dialogue],
-            tokenizer=tokenizer,
-            padding=DEFAULT_PADDING,
-            template_kwargs=template_kwargs,
-        )
+        try:
+            toks = TokenizedDataset.from_dialogue_list(
+                dialogues=[sample.dialogue],
+                tokenizer=tokenizer,
+                padding=DEFAULT_PADDING,
+                template_kwargs=template_kwargs,
+            )
+        except (AssertionError, Exception) as e:
+            n_skipped += 1
+            if n_skipped <= 3:
+                print(f"  Skipping val sample {i}: {type(e).__name__}: {str(e)[:120]}")
+            continue
 
         if reasoning_only:
             narrow_mask_to_reasoning(toks, tokenizer)
@@ -431,6 +438,9 @@ def _extract_val_sample_activations(
             spans=sample.spans,
         ))
         del acts
+
+    if n_skipped:
+        print(f"  Warning: skipped {n_skipped}/{len(val_samples)} val samples due to tokenization errors")
 
     return results
 

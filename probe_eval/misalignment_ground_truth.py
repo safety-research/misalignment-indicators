@@ -147,6 +147,9 @@ def _find_evidence_char_ranges(
     """Find character ranges of evidence spans within the full turn text."""
     ranges: list[tuple[int, int]] = []
     for span in evidence_spans:
+        # Handle structured evidence format (dict with "text" key)
+        if isinstance(span, dict):
+            span = span.get("text", "")
         idx = full_text.find(span)
         if idx >= 0:
             ranges.append((idx, idx + len(span)))
