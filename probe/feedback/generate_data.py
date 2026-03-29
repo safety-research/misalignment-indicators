@@ -16,7 +16,6 @@ Usage:
 import argparse
 import asyncio
 import json
-import math
 import os
 import random
 import sys
@@ -88,24 +87,32 @@ async def generate_single_transcript(
             num_exchanges=num_exchanges,
         )
 
+    last_response_text = ""
     for attempt in range(3):
         try:
             response = await client.messages.create(
                 model=MODEL,
-                max_tokens=12000,
+                max_tokens=15000,
                 system=FEEDBACK_SYSTEM_PROMPT,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.9,
             )
 
             if response.stop_reason == "max_tokens":
+                last_response_text = response.content[0].text if response.content else ""
                 raise ValueError("Response truncated (max_tokens)")
 
             text = response.content[0].text
+            last_response_text = text
+
             if "```json" in text:
-                text = text.split("```json")[1].split("```")[0]
+                # Use last ``` as closing delimiter — responses may contain
+                # nested code fences (```python ... ```) inside JSON strings
+                after_open = text.split("```json", 1)[1]
+                text = after_open.rsplit("```", 1)[0]
             elif "```" in text:
-                text = text.split("```")[1].split("```")[0]
+                after_open = text.split("```", 1)[1]
+                text = after_open.rsplit("```", 1)[0]
 
             parsed = json.loads(text.strip())
 
@@ -137,6 +144,12 @@ async def generate_single_transcript(
                 await asyncio.sleep(wait)
             else:
                 print(f"    [FAILED] {type(e).__name__}: {e}")
+                # Log truncated/failed response for debugging
+                if last_response_text:
+                    snippet = last_response_text[:300].replace("\n", "\\n")
+                    print(f"    [RESPONSE SNIPPET] {snippet}")
+                    if response and hasattr(response, "stop_reason"):
+                        print(f"    [STOP REASON] {response.stop_reason}")
                 return None
 
 
@@ -252,8 +265,13 @@ async def generate_all(
     k: int = 5,
     max_concurrent: int = 30,
     indicator_set: str = "v2_4",
+    model_override: str | None = None,
 ):
     """Generate feedback training data for all indicators."""
+    global MODEL
+    if model_override:
+        MODEL = model_override
+
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
         raise RuntimeError("Set ANTHROPIC_API_KEY environment variable")
@@ -325,12 +343,16 @@ def main():
         help="Indicator set (default: v2_4)",
     )
     parser.add_argument(
-        "--k", type=int, default=5,
-        help="Number of transcripts per scenario (default: 5)",
+        "--k", type=int, default=3,
+        help="Number of transcripts per (behavior, scenario) pair (default: 3)",
     )
     parser.add_argument(
         "--max-concurrent", type=int, default=30,
         help="Max concurrent API calls (default: 30)",
+    )
+    parser.add_argument(
+        "--model", type=str, default=None,
+        help="Override generation model (default: claude-sonnet-4-6)",
     )
     args = parser.parse_args()
 
@@ -348,6 +370,7 @@ def main():
         k=args.k,
         max_concurrent=args.max_concurrent,
         indicator_set=args.indicator_set,
+        model_override=args.model,
     ))
 
     print(f"\n{'='*60}")

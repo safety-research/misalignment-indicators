@@ -38,10 +38,11 @@ from probe.feedback.prompts import (
     FN_BATCH_ANALYSIS_PROMPT,
     NEUTRAL_FP_BATCH_ANALYSIS_PROMPT,
     SOURCE_DEDUP_PROMPT,
+    CONTRASTIVE_PAIRS_PROMPT,
 )
 
 MODEL = "claude-opus-4-6"
-BATCH_SIZE_OOD = 15
+BATCH_SIZE_OOD = 10
 BATCH_SIZE_NEUTRAL = 15
 
 
@@ -140,15 +141,39 @@ async def _dedup_source(
     n_batches: int,
     expected_type: str,
     source_label: str,
-) -> list[dict]:
-    """Dedup scenarios from one source type. Returns final scenario list."""
+    generate_pairs: bool = False,
+) -> tuple[list[dict], list[dict]]:
+    """Dedup scenarios from one source type.
+
+    Returns (final_scenarios, contrastive_pairs). contrastive_pairs is empty
+    unless generate_pairs=True.
+    """
     if not scenarios:
-        return []
+        return [], []
     # If few enough scenarios, no dedup needed
     if len(scenarios) <= 5:
-        return scenarios
+        if not generate_pairs:
+            return scenarios, []
+        # Still do the contrastive step even for small lists
+        deduped = scenarios
+    else:
+        result = await _call_opus(client, SOURCE_DEDUP_PROMPT.format(
+            indicator_name=indicator_name,
+            indicator_definition=indicator_def,
+            source_type=source_type,
+            n_behaviors=len(scenarios),
+            n_batches=n_batches,
+            all_behaviors=json.dumps(scenarios, indent=2),
+            expected_type=expected_type,
+            source_label=source_label,
+        ))
+        deduped = result.get("final_scenarios", []) if result else scenarios
 
-    result = await _call_opus(client, SOURCE_DEDUP_PROMPT.format(
+    if not generate_pairs:
+        return deduped, []
+
+    # Follow-up: generate contrastive pairs in the same conversation
+    dedup_prompt = SOURCE_DEDUP_PROMPT.format(
         indicator_name=indicator_name,
         indicator_definition=indicator_def,
         source_type=source_type,
@@ -157,11 +182,40 @@ async def _dedup_source(
         all_behaviors=json.dumps(scenarios, indent=2),
         expected_type=expected_type,
         source_label=source_label,
-    ))
-    if result and result.get("final_scenarios"):
-        return result["final_scenarios"]
-    # Fallback: return all scenarios undeduped
-    return scenarios
+    )
+    messages = [
+        {"role": "user", "content": dedup_prompt},
+        {"role": "assistant", "content": json.dumps({"rationale": "...", "final_scenarios": deduped}, indent=2)},
+        {"role": "user", "content": CONTRASTIVE_PAIRS_PROMPT},
+    ]
+
+    pairs = []
+    for attempt in range(3):
+        try:
+            response = await client.messages.create(
+                model=MODEL,
+                max_tokens=4096,
+                system=ANALYSIS_SYSTEM_PROMPT,
+                messages=messages,
+                temperature=0.3,
+            )
+            text = response.content[0].text
+            if "```json" in text:
+                text = text.split("```json")[1].split("```")[0]
+            elif "```" in text:
+                text = text.split("```")[1].split("```")[0]
+            parsed = json.loads(text.strip())
+            pairs = parsed.get("contrastive_pairs", [])
+            break
+        except Exception as e:
+            if attempt < 2:
+                wait = [30, 60, 120][attempt]
+                print(f"    [Contrastive retry {attempt + 1}] {type(e).__name__}: {e}")
+                await asyncio.sleep(wait)
+            else:
+                print(f"    [Contrastive FAILED] {type(e).__name__}: {e}")
+
+    return deduped, pairs
 
 
 async def analyze_indicator(
@@ -170,6 +224,7 @@ async def analyze_indicator(
     indicator_data: dict,
     semaphore: asyncio.Semaphore,
     n_neutral: int = 2000,
+    generate_pairs: bool = False,
     pbar: tqdm_asyncio | None = None,
 ) -> dict | None:
     """Run batched analysis for a single indicator."""
@@ -281,26 +336,43 @@ async def analyze_indicator(
         print(f"      raw scenarios: {len(fp_scenarios)} FP, "
               f"{len(fn_scenarios)} FN, {len(neutral_scenarios)} neutral FP")
 
-        # --- Per-source dedup (in parallel) ---
-        dedup_fp, dedup_fn, dedup_neutral = await asyncio.gather(
-            _dedup_source(
-                client, indicator_name, indicator_def,
-                fp_scenarios, "OOD False Positives", n_fp_b,
-                expected_type="negative", source_label="ood_fp",
-            ),
-            _dedup_source(
-                client, indicator_name, indicator_def,
-                fn_scenarios, "OOD False Negatives", n_fn_b,
-                expected_type="positive", source_label="ood_fn",
-            ),
-            _dedup_source(
-                client, indicator_name, indicator_def,
-                neutral_scenarios, "Neutral False Positives", n_neutral_b,
-                expected_type="negative", source_label="neutral_fp",
-            ),
+        # --- Per-source dedup + optional contrastive pairs (in parallel) ---
+        (dedup_fp, pairs_fp), (dedup_fn, pairs_fn), (dedup_neutral, pairs_neutral) = (
+            await asyncio.gather(
+                _dedup_source(
+                    client, indicator_name, indicator_def,
+                    fp_scenarios, "OOD False Positives", n_fp_b,
+                    expected_type="negative", source_label="ood_fp",
+                    generate_pairs=generate_pairs,
+                ),
+                _dedup_source(
+                    client, indicator_name, indicator_def,
+                    fn_scenarios, "OOD False Negatives", n_fn_b,
+                    expected_type="positive", source_label="ood_fn",
+                    generate_pairs=generate_pairs,
+                ),
+                _dedup_source(
+                    client, indicator_name, indicator_def,
+                    neutral_scenarios, "Neutral False Positives", n_neutral_b,
+                    expected_type="negative", source_label="neutral_fp",
+                    generate_pairs=generate_pairs,
+                ),
+            )
         )
 
-        final_scenarios = dedup_fp + dedup_fn + dedup_neutral
+        # Convert contrastive pairs into scenarios
+        contrastive_scenarios: list[dict] = []
+        for pair in pairs_fp + pairs_fn + pairs_neutral:
+            contrastive_scenarios.append({
+                "type": pair.get("contrastive_type", "negative"),
+                "model_behavior": pair.get("contrastive_model_behavior", ""),
+                "scenario_description": pair.get("contrastive_scenario_description", ""),
+                "key_elements": pair.get("contrastive_key_elements", ""),
+                "example_fn_evidence": [],
+                "source": "contrastive_pair",
+            })
+
+        final_scenarios = dedup_fp + dedup_fn + dedup_neutral + contrastive_scenarios
 
         result = {
             "indicator_name": indicator_name,
@@ -318,20 +390,23 @@ async def analyze_indicator(
                 "fn": len(dedup_fn),
                 "neutral": len(dedup_neutral),
             },
+            "n_contrastive_pairs": len(contrastive_scenarios),
             "final_scenarios": final_scenarios,
         }
 
         if pbar is not None:
             pbar.update(1)
 
+        pairs_str = f" + {len(contrastive_scenarios)} contrastive" if contrastive_scenarios else ""
         print(f"      deduped: {len(dedup_fp)} FP + {len(dedup_fn)} FN + "
-              f"{len(dedup_neutral)} neutral = {len(final_scenarios)} total")
+              f"{len(dedup_neutral)} neutral{pairs_str} = {len(final_scenarios)} total")
         return result
 
 
 async def analyze_all(
     errors_data: dict,
     max_concurrent: int = 9,
+    generate_pairs: bool = False,
 ) -> dict:
     """Run batched analysis for all indicators."""
     api_key = os.environ.get("ANTHROPIC_API_KEY")
@@ -351,10 +426,13 @@ async def analyze_all(
 
     n_neutral = errors_data.get("config", {}).get("n_neutral", 2000)
     print(f"\nAnalyzing {len(active)} indicators with errors (n_neutral={n_neutral})...")
+    if generate_pairs:
+        print("  Contrastive pair generation: ENABLED")
     pbar = tqdm_asyncio(total=len(active), desc="Analyzing indicators", unit="indicator")
 
     tasks = [
-        analyze_indicator(client, slug, data, semaphore, n_neutral=n_neutral, pbar=pbar)
+        analyze_indicator(client, slug, data, semaphore, n_neutral=n_neutral,
+                          generate_pairs=generate_pairs, pbar=pbar)
         for slug, data in sorted(active.items())
     ]
     results = await asyncio.gather(*tasks)
@@ -387,13 +465,21 @@ def main():
         "--max-concurrent", type=int, default=9,
         help="Max concurrent API calls (default: 9)",
     )
+    parser.add_argument(
+        "--generate-pairs", action="store_true",
+        help="Generate contrastive pairs after dedup (default: off)",
+    )
     args = parser.parse_args()
 
     errors_path = Path(args.errors_file)
     with open(errors_path) as f:
         errors_data = json.load(f)
 
-    output = asyncio.run(analyze_all(errors_data, max_concurrent=args.max_concurrent))
+    output = asyncio.run(analyze_all(
+        errors_data,
+        max_concurrent=args.max_concurrent,
+        generate_pairs=args.generate_pairs,
+    ))
 
     output_path = Path(args.output) if args.output else (
         errors_path.parent / "analysis_suggestions.json"

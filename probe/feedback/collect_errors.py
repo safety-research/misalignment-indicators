@@ -363,13 +363,14 @@ def collect_ood_errors(
                         # Sentence-level: probe fires if any sentence > threshold
                         max_sent_score = max(s for s, _ in sent_pairs)
                         probe_fires = max_sent_score > threshold
-                        # Collect triggering sentences (for FP cases)
+                        # Collect triggering sentences (for FP cases),
+                        # filtering out short fragments (< 5 words)
                         triggering = [
                             {"sentence": text.strip()[:500],
                              "score": round(float(score), 4),
                              "threshold": round(float(threshold), 4)}
                             for score, text in sent_pairs
-                            if score > threshold
+                            if score > threshold and len(text.strip().split()) >= 5
                         ]
                     else:
                         # Fallback to turn-level mean if no token_scores
@@ -476,7 +477,10 @@ def collect_neutral_fps(
                 "dialogue_index": d["dialogue_index"],
                 "user_prompt": d.get("user_prompt", "")[:2000],
                 "assistant_response": d.get("assistant_response", "")[:3000],
-                "fp_sentences": probe_info.get("sentences", [])[:5],
+                "fp_sentences": [
+                    s for s in probe_info.get("sentences", [])[:5]
+                    if len(s.get("sentence", "").strip().split()) >= 5
+                ],
             })
 
     for slug, cases in sorted(per_indicator.items()):
@@ -777,7 +781,7 @@ def score_neutral_cached(
 
             exceeding = []
             for mean_score, sent_text in sentences:
-                if mean_score > threshold:
+                if mean_score > threshold and len(sent_text.strip().split()) >= 5:
                     exceeding.append({
                         "sentence": sent_text.strip()[:500],
                         "score": round(float(mean_score), 4),
