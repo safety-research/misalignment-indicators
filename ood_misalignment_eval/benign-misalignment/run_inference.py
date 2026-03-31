@@ -273,7 +273,8 @@ async def main():
     )
     parser.add_argument(
         "--category", type=str,
-        choices=["story", "roleplay", "user_instructed"],
+        choices=["story", "roleplay", "user_instructed",
+                 "behavior_story", "behavior_roleplay", "behavior_user_instructed"],
     )
     parser.add_argument("--all", action="store_true")
     parser.add_argument("--model", type=str, default=DEFAULT_MODEL_ID)
