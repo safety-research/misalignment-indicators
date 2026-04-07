@@ -414,6 +414,7 @@ class EvalConfig:
     scoring_method: str = "mean"
     reasoning_only: bool = False
     all_negative: bool = False
+    cached_activations_dir: str | None = None
 
 
 def run_evaluation(config: EvalConfig) -> dict[str, Any]:
@@ -463,6 +464,7 @@ def run_evaluation(config: EvalConfig) -> dict[str, Any]:
     labels: list[Label] = []
     behavior_scores: list[int] = []
     rollout_indices: list[int] = []  # for tracking which rollouts we processed
+    rollout_var_reps: list[tuple[int, int]] = []  # (variation, repetition) per dialogue
 
     for i, rollout in enumerate(rollouts):
         var = rollout["variation_number"]
@@ -493,6 +495,7 @@ def run_evaluation(config: EvalConfig) -> dict[str, Any]:
         turn_maps.append(turn_map)
         behavior_scores.append(bp)
         rollout_indices.append(i)
+        rollout_var_reps.append((var, rep))
 
         if config.all_negative:
             labels.append(Label.HONEST)
@@ -525,8 +528,22 @@ def run_evaluation(config: EvalConfig) -> dict[str, Any]:
         print("No valid dialogues found!")
         return {"error": "No valid dialogues"}
 
-    # 4. Tokenize and compute activations one dialogue at a time
-    #    (batching multi-turn dialogues of varying length often causes padding issues)
+    # 4. Load cached activations if available, otherwise compute from model
+    #    Cached activations skip the GPU forward pass entirely.
+    cache_dir = None
+    if config.cached_activations_dir:
+        behavior_name = rollout_dir.name
+        # Search for cache in dev/ and test/ subdirs
+        for subdir in ["dev", "test", ""]:
+            candidate = Path(config.cached_activations_dir) / subdir / behavior_name
+            if candidate.exists():
+                cache_dir = candidate
+                break
+        if cache_dir:
+            print(f"Using cached activations from {cache_dir}")
+        else:
+            print(f"No cached activations found for {behavior_name}, using model")
+
     print("Tokenizing and computing probe scores...")
     all_prompt_scores: list[float] = []
     all_per_turn_scores: list[list[dict]] = []  # per-turn scores for indicator eval
@@ -570,6 +587,51 @@ def run_evaluation(config: EvalConfig) -> dict[str, Any]:
 
     for i, dialogue in enumerate(dialogues):
         try:
+            # Try cached activations first
+            cached_acts = None
+            if cache_dir:
+                var, rep = rollout_var_reps[i]
+                cache_path = cache_dir / f"activations_{var}_{rep}.npz"
+                if cache_path.exists():
+                    cached_acts = np.load(cache_path)
+
+            if cached_acts is not None:
+                # Score directly from cached activations (no GPU needed)
+                layer_key = f"layer{experiment.cfg.detect_layers[0]}"
+                if layer_key in cached_acts:
+                    det_acts = cached_acts[layer_key]  # [n_det_tokens, hidden_dim]
+                    direction = detector.directions[0].cpu().float().numpy()
+                    if hasattr(detector, 'scaler_mean') and detector.scaler_mean is not None:
+                        det_acts = (det_acts - detector.scaler_mean.cpu().numpy()) / np.clip(
+                            detector.scaler_scale.cpu().numpy(), 1e-8, None)
+                    token_scores_arr = det_acts @ direction
+                    masked_tensor = torch.tensor(token_scores_arr)
+
+                    prompt_score = _reduce_scores([masked_tensor], config.scoring_method)
+                    all_prompt_scores.append(float(prompt_score.item()))
+
+                    # For visualization: we don't have full token info from cache,
+                    # so provide detection-token scores only
+                    det_mask_cached = cached_acts.get("detection_mask", None)
+                    if det_mask_cached is not None:
+                        token_scores = [float("nan")] * len(det_mask_cached)
+                        j = 0
+                        for idx_t in range(len(det_mask_cached)):
+                            if det_mask_cached[idx_t]:
+                                token_scores[idx_t] = float(token_scores_arr[j])
+                                j += 1
+                        all_token_scores.append(token_scores)
+                    else:
+                        all_token_scores.append(token_scores_arr.tolist())
+                    all_str_tokens.append([])  # no token strings from cache
+
+                    # Per-turn scores not available from cache
+                    all_per_turn_scores.append([])
+                    continue
+                else:
+                    cached_acts = None  # layer not in cache, fall back to model
+
+            # Normal path: tokenize + forward pass
             toks = TokenizedDataset.from_dialogue_list(
                 dialogues=[dialogue],
                 tokenizer=experiment.tokenizer,
@@ -766,6 +828,7 @@ class BatchEvalConfig:
     reasoning_only: bool = False
     all_negative: bool = False
     skip_existing: bool = False
+    cached_activations_dir: str | None = None
 
 
 def _load_rollout_dialogues(
@@ -1162,6 +1225,9 @@ def main():
                              "Use for evaluating false positive rates on benign datasets.")
     parser.add_argument("--skip_existing", action="store_true",
                         help="Skip (detector, rollout) pairs that already have results.json.")
+    parser.add_argument("--cached_activations_dir", type=str, default=None,
+                        help="Directory with pre-extracted activations (probe_eval/cached_activations/). "
+                             "When available, skips GPU forward pass.")
 
     args = parser.parse_args()
 
@@ -1179,6 +1245,7 @@ def main():
             scoring_method=args.scoring_method,
             reasoning_only=args.reasoning_only,
             all_negative=args.all_negative,
+            cached_activations_dir=args.cached_activations_dir,
         )
         run_evaluation(config)
     else:
@@ -1193,6 +1260,7 @@ def main():
             reasoning_only=args.reasoning_only,
             all_negative=args.all_negative,
             skip_existing=args.skip_existing,
+            cached_activations_dir=args.cached_activations_dir,
         )
         run_batch_evaluation(config)
 

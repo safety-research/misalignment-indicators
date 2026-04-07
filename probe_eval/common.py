@@ -150,7 +150,8 @@ def get_concept_from_experiment_folder(experiment_folder: str) -> str | None:
     """
     parts = experiment_folder.split("/")
     for i, part in enumerate(parts):
-        if part == "probes" and i + 2 < len(parts):
+        if part.startswith("probes") and i + 2 < len(parts):
+            # Handles: probes/{set}/{concept}/... and probes_v2/{set}/{concept}/...
             return parts[i + 2]
         if part.startswith("trained_probes") and i + 1 < len(parts):
             return parts[i + 1]
