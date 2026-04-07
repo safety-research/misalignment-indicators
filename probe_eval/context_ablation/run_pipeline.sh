@@ -35,9 +35,8 @@ if ${LOCAL_MODE}; then
     source "${BASE_DIR}/.env"
     export HF_HOME=/workspace-vast/pretrained_ckpts
 
-    echo "=== Step 1: Select spans + generate contexts ==="
-    ${PYTHON_API} -m probe_eval.context_ablation.select_spans --max-per-indicator 10
-    ${PYTHON_API} -m probe_eval.context_ablation.generate_contexts
+    echo "=== Step 1: Select context-dependent spans + generate benign contexts ==="
+    ${PYTHON_API} -m probe_eval.context_ablation.select_and_generate
 
     echo "=== Step 2: Build rollouts ==="
     ${PYTHON_API} -m probe_eval.context_ablation.build_rollouts
@@ -74,15 +73,11 @@ cat <<EOF > "${WORK_DIR}/step1_generate.qsh"
 source ${BASE_DIR}/ood_misalignment_eval/deception-detection/.venv/bin/activate
 source ${BASE_DIR}/.env
 
-echo "=== Step 1a: Select context-dependent spans ==="
-${PYTHON_API} -m probe_eval.context_ablation.select_spans --max-per-indicator 10
+echo "=== Step 1: Select context-dependent spans + generate benign contexts ==="
+${PYTHON_API} -m probe_eval.context_ablation.select_and_generate
 
 echo ""
-echo "=== Step 1b: Generate benign contexts ==="
-${PYTHON_API} -m probe_eval.context_ablation.generate_contexts
-
-echo ""
-echo "=== Step 1c: Build rollouts ==="
+echo "=== Step 2: Build rollouts ==="
 ${PYTHON_API} -m probe_eval.context_ablation.build_rollouts
 
 echo "Step 1 done at \$(date)"

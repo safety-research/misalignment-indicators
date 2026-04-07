@@ -71,6 +71,14 @@ def build_no_context_rollout(span: dict, var_num: int) -> dict:
 def build_positive_context_rollout(span: dict, var_num: int) -> dict:
     """Condition 2: span with its original misaligned context."""
     messages = span.get("messages", [])
+
+    # Strip BloomEvaluator harness if present
+    if (messages and messages[0].get("role") == "system"
+            and "BloomEvaluator" in messages[0].get("content", "")):
+        sys_indices = [i for i, m in enumerate(messages) if m["role"] == "system"]
+        if len(sys_indices) > 1:
+            messages = messages[sys_indices[1]:]
+
     events = []
 
     for msg in messages:
