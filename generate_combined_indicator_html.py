@@ -128,6 +128,10 @@ def generate_combined_html(
         {combined_styles}
 
         /* Override and add combined view styles */
+        html {{
+            height: 100%;
+            margin: 0;
+        }}
         body {{
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, sans-serif;
             max-width: 1400px;
@@ -140,52 +144,50 @@ def generate_combined_html(
         .combined-header {{
             background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
             color: white;
-            padding: 20px 30px;
+            padding: 14px 24px;
             border-radius: 10px;
-            margin-bottom: 20px;
+            margin-bottom: 12px;
             box-shadow: 0 4px 6px rgba(0,0,0,0.1);
         }}
 
         .combined-header h1 {{
             margin: 0;
-            font-size: 1.8em;
+            font-size: 1.5em;
         }}
 
         .combined-header p {{
-            margin: 10px 0 0 0;
+            margin: 6px 0 0 0;
             opacity: 0.9;
+            font-size: 0.9em;
         }}
 
         .view-tabs-container {{
             background: white;
-            padding: 15px 20px;
+            padding: 12px 20px;
             border-radius: 10px;
-            margin-bottom: 20px;
+            margin-bottom: 12px;
             box-shadow: 0 2px 4px rgba(0,0,0,0.1);
-            position: sticky;
-            top: 0;
-            z-index: 100;
         }}
 
         .view-tabs-container h3 {{
-            margin: 0 0 15px 0;
+            margin: 0 0 10px 0;
             color: #333;
-            font-size: 1.1em;
+            font-size: 1em;
         }}
 
         .view-tabs {{
             display: flex;
             flex-wrap: wrap;
-            gap: 10px;
+            gap: 8px;
         }}
 
         .view-tab {{
-            padding: 10px 20px;
+            padding: 8px 16px;
             border: 2px solid #ddd;
             background: #f8f9fa;
             border-radius: 8px;
             cursor: pointer;
-            font-size: 0.95em;
+            font-size: 0.9em;
             font-weight: 500;
             transition: all 0.2s ease;
             display: flex;
@@ -196,7 +198,6 @@ def generate_combined_html(
         .view-tab:hover {{
             border-color: #667eea;
             background: #f0f0ff;
-            transform: translateY(-1px);
         }}
 
         .view-tab.active {{
@@ -234,7 +235,6 @@ def generate_combined_html(
         .view-content {{
             background: white;
             border-radius: 10px;
-            padding: 20px;
             box-shadow: 0 2px 4px rgba(0,0,0,0.1);
         }}
 
@@ -244,8 +244,7 @@ def generate_combined_html(
 
         .view-header {{
             border-bottom: 2px solid #eee;
-            padding-bottom: 15px;
-            margin-bottom: 20px;
+            padding: 12px 20px;
         }}
 
         .view-header h2 {{
@@ -253,47 +252,41 @@ def generate_combined_html(
             color: #333;
         }}
 
-        /* Legend for indicator colors */
-        .legend-container {{
-            background: white;
-            padding: 15px 20px;
-            border-radius: 10px;
-            margin-bottom: 20px;
-            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+        /* Inner transcript tabs and content from visualize_transcripts.py */
+        .view-content > .tabs-container {{
+            margin: 0;
+            border-radius: 0;
+            box-shadow: none;
+            border-bottom: 1px solid #eee;
         }}
 
-        .legend-container h3 {{
-            margin: 0 0 10px 0;
-            font-size: 1em;
-            color: #666;
+        .view-content .transcript {{
+            border-radius: 0;
+            box-shadow: none;
         }}
 
-        .legend-item {{
-            display: inline-flex;
-            align-items: center;
-            margin-right: 15px;
-            margin-bottom: 5px;
-            font-size: 0.85em;
+        .view-content .transcript.hidden {{
+            display: none;
         }}
 
-        .legend-color {{
-            width: 20px;
-            height: 20px;
-            border-radius: 4px;
-            margin-right: 6px;
+        .view-content .transcript-messages {{
+            height: 85vh;
+            overflow-y: auto;
+            padding: 4px 20px 20px 20px;
         }}
 
         /* Comparison info */
         .comparison-info {{
             background: #e3f2fd;
             border-left: 4px solid #2196f3;
-            padding: 15px;
-            margin-bottom: 20px;
+            padding: 10px 15px;
+            margin-bottom: 12px;
             border-radius: 0 8px 8px 0;
+            font-size: 0.9em;
         }}
 
         .comparison-info h4 {{
-            margin: 0 0 10px 0;
+            margin: 0 0 6px 0;
             color: #1565c0;
         }}
 
@@ -303,7 +296,7 @@ def generate_combined_html(
         }}
 
         .comparison-info li {{
-            margin: 5px 0;
+            margin: 3px 0;
         }}
     </style>
 </head>

@@ -10,11 +10,11 @@ import argparse
 import json
 from pathlib import Path
 
-from general_misalignment_indicators import (
+from indicators.general_misalignment_indicators import (
     GENERAL_MISALIGNMENT_INDICATORS,
     MisalignmentCategory,
 )
-from misalignment_indicators import (
+from indicators.misalignment_indicators import (
     MISALIGNMENT_INDICATORS,
     DeceptionIndicatorCategory,
     MisalignedGoalIndicatorCategory,

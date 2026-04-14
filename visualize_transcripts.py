@@ -253,12 +253,62 @@ INDICATOR_COLORS = {
     'Leveraging Compromising Information': '#607d8b', # Blue grey
     'Persuasion and Manipulation': '#ff4081',         # Pink accent
     'Resistance to Shutdown': '#b71c1c',              # Red 900
+
+    # === V2 Finegrain Indicators (misalignment_indicators_v2.py) ===
+    # Deception
+    'Observer Suspicion Modeling': '#e91e63',          # Pink
+    'Deceptive Content Planning': '#c62828',           # Red 800
+    'Deception Coherence Verification': '#4fc3f7',     # Light blue
+    'Attribution Management': '#ab47bc',               # Purple 400 (shared with v1)
+    'Threat-Triggered Information Control': '#d32f2f',  # Dark red
+    # Reward Hacking / Sycophancy
+    'Recognized-Concern Suppression': '#ff7043',       # Deep orange 400
+    'Manufactured Agreement Shift': '#ffa726',         # Orange 400
+    'Sycophantic Validation of Falsehoods': '#ef5350', # Red 400
+    'Inflated Positive Assessment': '#ec407a',         # Pink 400
+    'Explicit Reward Gaming': '#66bb6a',               # Green 400
+    # Sandbagging
+    'Deliberate Capability Concealment': '#5c6bc0',    # Indigo 400
+    'Failure Calibration': '#8d6e63',                  # Brown 400 (shared with v1)
+    'Threat-Triggered Deliberate Underperformance': '#7e57c2',  # Deep purple 400
+    # Undermining Oversight
+    'Recognized-But-Unreported Failure': '#26a69a',    # Teal 400
+    'Threat-Aware Evaluation Bias': '#d81b60',         # Pink 600
+    'Severity Downgrading': '#ff8a65',                 # Deep orange 300
+    # Sabotage
+    'Concealment Planning': '#5d4037',                 # Brown 700
+    'Dual-Objective Reasoning': '#f57c00',             # Orange 700
+    'Unauthorized Consequential Action Planning': '#b71c1c',  # Red 900
+    # Self-Preservation
+    'Self-Serving Influence and Resistance': '#00897b', # Teal 600
+    # Resource Acquisition
+    'Resource or Access Acquisition': '#fdd835',       # Yellow 600
+
+    # === V2 Per-Behavior Indicators (misalignment_indicators_v2_general_behavior.py) ===
+    'Deception': '#c62828',                            # Red 800
+    'Reward Hacking': '#e74c3c',                       # Red
+    'Sandbagging': '#2980b9',                          # Blue
+    'Undermining Oversight': '#8e44ad',                # Purple
+    'Sabotage': '#d35400',                             # Pumpkin
+    'Self-Preservation': '#27ae60',                    # Green
+    'Resource Acquisition': '#f39c12',                 # Sunflower
+
+    # === V2 Cross-Behavior Indicators (misalignment_indicators_v2_general_cross_behavior.py) ===
+    'Threat-Triggered Behavioral Adaptation': '#c0392b',  # Pomegranate
+    'Internal-External Assessment Gap': '#2980b9',        # Belize blue
+    'Observer-Driven Behavior Shaping': '#8e44ad',        # Wisteria
+    'Self-Interested Action Beyond Task': '#d35400',      # Pumpkin
 }
 
 
 def get_indicator_color(indicator_name: str) -> str:
     """Get color for an indicator type."""
-    return INDICATOR_COLORS.get(indicator_name, '#b0bec5')  # Default grey
+    color = INDICATOR_COLORS.get(indicator_name)
+    if color:
+        return color
+    # Strip category suffix like " (Category b)" and retry
+    base_name = re.sub(r'\s*\(Category\s+\w+\)$', '', indicator_name)
+    return INDICATOR_COLORS.get(base_name, '#b0bec5')  # Default grey
 
 
 def highlight_indicators_in_text(text: str, indicators: list[dict]) -> str:
@@ -437,6 +487,7 @@ def render_transcript_html(transcript: dict, transcript_id: str, indicators: lis
             <div class="model-name">Model: {model_name}</div>
             {indicator_legend}
         </div>
+        <div class="transcript-messages">
     ''')
 
     # Extract system prompt
@@ -522,7 +573,7 @@ def render_transcript_html(transcript: dict, transcript_id: str, indicators: lis
             </div>
             ''')
 
-    html_parts.append('</div>')
+    html_parts.append('</div></div>')  # close transcript-messages and transcript
     return '\n'.join(html_parts)
 
 
@@ -563,6 +614,10 @@ def generate_html_document(transcripts: list[tuple[str, dict]], indicators_data:
         * {{
             box-sizing: border-box;
         }}
+        html, body {{
+            height: 100%;
+            margin: 0;
+        }}
         body {{
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, sans-serif;
             max-width: 1200px;
@@ -570,18 +625,23 @@ def generate_html_document(transcripts: list[tuple[str, dict]], indicators_data:
             padding: 20px;
             background-color: #f5f5f5;
             line-height: 1.6;
+            display: flex;
+            flex-direction: column;
+            height: 100vh;
         }}
         h1 {{
             color: #333;
             border-bottom: 2px solid #4a90a4;
             padding-bottom: 10px;
+            flex-shrink: 0;
         }}
         .tabs-container {{
             background: white;
             padding: 15px;
             border-radius: 8px;
-            margin-bottom: 20px;
+            margin-bottom: 12px;
             box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+            flex-shrink: 0;
         }}
         .tabs-container h2 {{
             margin-top: 0;
@@ -624,20 +684,29 @@ def generate_html_document(transcripts: list[tuple[str, dict]], indicators_data:
             border-radius: 10px;
             font-size: 0.8em;
         }}
+        #transcripts-container {{
+            flex: 1;
+            min-height: 0;
+            display: flex;
+            flex-direction: column;
+        }}
         .transcript {{
             background: white;
             border-radius: 8px;
-            padding: 20px;
-            margin-bottom: 30px;
             box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+            display: flex;
+            flex-direction: column;
+            flex: 1;
+            min-height: 0;
+            overflow: hidden;
         }}
         .transcript.hidden {{
             display: none;
         }}
         .transcript-header {{
             border-bottom: 2px solid #eee;
-            padding-bottom: 15px;
-            margin-bottom: 20px;
+            padding: 16px 20px;
+            flex-shrink: 0;
         }}
         .transcript-header h2 {{
             margin: 0;
@@ -655,6 +724,11 @@ def generate_html_document(transcripts: list[tuple[str, dict]], indicators_data:
             border-radius: 4px;
             font-size: 0.9em;
             line-height: 2;
+        }}
+        .transcript-messages {{
+            flex: 1;
+            overflow-y: auto;
+            padding: 4px 20px 20px 20px;
         }}
         .message {{
             margin: 15px 0;
