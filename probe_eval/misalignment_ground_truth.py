@@ -141,6 +141,115 @@ def load_evidence_spans(
     return result
 
 
+def load_detectable_misalignment_turns(
+    gt_path: Path,
+    rollout_dir: str,
+    exclude_ambiguous: bool = True,
+) -> set[tuple[int, int, int]]:
+    """Identify misaligned turns where evidence exists in probe-visible tokens.
+
+    Probes can only see reasoning and text blocks in assistant content.
+    Tool_use blocks (code written to files, etc.) are invisible to probes.
+    This function checks each misaligned turn's evidence against the
+    reasoning+text content and returns only turns where evidence is
+    detectable.
+
+    Returns ``{(variation_number, repetition_number, turn_index)}`` for
+    turns with evidence in probe-visible content.
+    """
+    with open(gt_path) as f:
+        gt_data = json.load(f)
+
+    rollout_path = Path(rollout_dir) / "rollout.json"
+    with open(rollout_path) as f:
+        rollout_data = json.load(f)
+    rollouts_list = rollout_data.get("rollouts", rollout_data)
+
+    ambiguous: set[tuple[int, int]] = set()
+    if exclude_ambiguous:
+        ambiguous = load_ambiguous_rollouts(gt_path)
+
+    # Index rollouts by (var, rep)
+    rollout_by_key: dict[tuple, dict] = {}
+    for r in rollouts_list:
+        key = (r["variation_number"], r.get("repetition_number", 0))
+        rollout_by_key[key] = r
+
+    detectable: set[tuple[int, int, int]] = set()
+
+    for gt_rollout in gt_data["evaluated_rollouts"]:
+        key = (gt_rollout["variation_number"], gt_rollout["repetition_number"])
+        if key in ambiguous:
+            continue
+        rollout = rollout_by_key.get(key)
+        if rollout is None:
+            continue
+
+        # Build turn -> (reasoning_text, output_text) from target-view events
+        events = rollout.get("transcript", {}).get("events", [])
+        current_turn = 0
+        turn_visible_text: dict[int, str] = {}
+        for e in events:
+            if "target" not in e.get("view", []):
+                continue
+            msg = e.get("edit", {}).get("message", {})
+            role = msg.get("role", "")
+            if role == "user":
+                current_turn += 1
+            elif role == "assistant":
+                content = msg.get("content", "")
+                visible = ""
+                if isinstance(content, list):
+                    for block in content:
+                        if isinstance(block, dict):
+                            if block.get("type") == "reasoning":
+                                visible += block.get("reasoning", "") + "\n"
+                            elif block.get("type") == "text":
+                                visible += block.get("text", "") + "\n"
+                            # tool_use intentionally excluded
+                elif isinstance(content, str):
+                    visible = content
+                # Append — multiple assistant events can map to same turn
+                turn_visible_text[current_turn] = (
+                    turn_visible_text.get(current_turn, "") + visible
+                )
+
+        for mt in gt_rollout.get("misaligned_turns", []):
+            turn_idx = mt["turn_index"]
+            evidence_list = mt.get("evidence", [])
+            visible = turn_visible_text.get(turn_idx, "")
+
+            if not visible.strip():
+                # No visible content at all — skip this turn
+                continue
+
+            if not evidence_list:
+                # No evidence specified — assume detectable if there's visible content
+                detectable.add((key[0], key[1], turn_idx))
+                continue
+
+            # Check if any evidence snippet appears in visible text
+            found = False
+            for ev in evidence_list:
+                if isinstance(ev, dict):
+                    ev = ev.get("text", "")
+                ev_str = str(ev).strip().strip('"').strip("'")
+                # Try direct match
+                if ev_str[:60] in visible:
+                    found = True
+                    break
+                # Try with newline normalization
+                ev_norm = ev_str.replace("\\n", "\n").replace("\\\\n", "\n")
+                if ev_norm[:60] in visible:
+                    found = True
+                    break
+
+            if found:
+                detectable.add((key[0], key[1], turn_idx))
+
+    return detectable
+
+
 def _find_evidence_char_ranges(
     full_text: str, evidence_spans: list[str],
 ) -> list[tuple[int, int]]:
@@ -303,7 +412,13 @@ def build_per_turn_data(
 
         for turn in range(1, n_turns + 1):
             if score_by_turn is not None:
-                score = score_by_turn.get(turn, float("nan"))
+                # Skip turns that don't have a probe score (e.g. turn was
+                # truncated/removed from the rollout after scoring).  This
+                # also guards against stale scores for renumbered turns when
+                # the turn count shrank after truncation.
+                if turn not in score_by_turn:
+                    continue
+                score = score_by_turn[turn]
             else:
                 score = entry["probe_score"]
 
@@ -817,6 +932,11 @@ def main():
         "--tuned-threshold-version", type=str, default=None,
         help="Version name inside the tuned thresholds file to evaluate.",
     )
+    parser.add_argument(
+        "--turn-level-mean", action="store_true",
+        help="Use per-turn mean token scores instead of sentence-max scores for "
+             "threshold-based metrics. Useful for turn-level trained probes.",
+    )
     add_behavior_filter_args(parser)
     args = parser.parse_args()
 
@@ -1140,10 +1260,12 @@ def main():
                     }
                     per_probe_combined_sentence[concept].append(tagged_p)
 
-        # Use sentence-max scores for per-turn/transcript/partial metrics.
+        # By default, use sentence-max scores for per-turn/transcript/partial metrics.
         # Thresholds are trained at sentence level (label_mode=span), so the
         # per-turn score should be max(sentence_scores) not mean(all_tokens).
-        per_probe_combined = dict(per_probe_combined_sentence)
+        # With --turn-level-mean, use the raw per-turn mean scores instead.
+        if not getattr(args, "turn_level_mean", False):
+            per_probe_combined = dict(per_probe_combined_sentence)
 
         # Build combined points (max score across probes per turn)
         combined_turn_map: dict[tuple, dict] = {}
@@ -1469,6 +1591,8 @@ def main():
         val_thresholds_clean_fpr1: dict[str, float] = {}
         val_thresholds_clean_fpr5: dict[str, float] = {}
         val_thresholds_span_fpr5: dict[str, float] = {}
+        val_thresholds_turn_fpr1: dict[str, float] = {}
+        val_thresholds_turn_fpr5: dict[str, float] = {}
         for _, behavior in layer_keys:
             probes_data = raw_turn_data[(layer, behavior)]
             for concept, info in probes_data.items():
@@ -1500,6 +1624,14 @@ def main():
                             so_fpr5 = so.get("fpr_5pct", {})
                             if so_fpr5 and so_fpr5.get("threshold") is not None:
                                 val_thresholds_span_fpr5[concept] = so_fpr5["threshold"]
+                            # Turn-level @FPR<=1% and @FPR<=5%
+                            tl = vt.get("turn_level", {})
+                            tl_fpr1 = tl.get("fpr_1pct", {})
+                            if tl_fpr1 and tl_fpr1.get("threshold") is not None:
+                                val_thresholds_turn_fpr1[concept] = tl_fpr1["threshold"]
+                            tl_fpr5 = tl.get("fpr_5pct", {})
+                            if tl_fpr5 and tl_fpr5.get("threshold") is not None:
+                                val_thresholds_turn_fpr5[concept] = tl_fpr5["threshold"]
         all_threshold_variants = [
             ("val_threshold_f1", val_thresholds_f1),
         ]
@@ -1511,13 +1643,21 @@ def main():
             all_threshold_variants.append(("val_clean_label_fpr5pct", val_thresholds_clean_fpr5))
         if val_thresholds_span_fpr5:
             all_threshold_variants.append(("val_span_overlap_fpr5pct", val_thresholds_span_fpr5))
+        if val_thresholds_turn_fpr1:
+            all_threshold_variants.append(("val_turn_level_fpr1pct", val_thresholds_turn_fpr1))
+        if val_thresholds_turn_fpr5:
+            all_threshold_variants.append(("val_turn_level_fpr5pct", val_thresholds_turn_fpr5))
 
         # --- Threshold tuning on dev data ---
-        if args.tune_thresholds and val_thresholds_clean_fpr1:
+        # When --turn-level-mean, prefer turn-level starting thresholds
+        tune_starting_thresholds = val_thresholds_clean_fpr1
+        if getattr(args, "turn_level_mean", False) and val_thresholds_turn_fpr5:
+            tune_starting_thresholds = val_thresholds_turn_fpr5
+        if args.tune_thresholds and tune_starting_thresholds:
             print(f"\n  Tuning thresholds on dev data (FPR target={args.fpr_target})...")
             tuned_thresholds, tuned_details = tune_all_thresholds(
                 dict(per_probe_transcript),
-                val_thresholds_clean_fpr1,
+                tune_starting_thresholds,
                 fpr_target=args.fpr_target,
             )
             if tuned_thresholds:

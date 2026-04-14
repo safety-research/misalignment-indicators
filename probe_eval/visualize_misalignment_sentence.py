@@ -453,7 +453,7 @@ _t = _t.replace(
 # 11. Override getRolloutFpFn to use sentence-based detection
 _t = _t.replace(
     """function getRolloutFpFn(beh, rolloutIndex) {
-    const variation = rolloutIndex + 1;
+    const variation = getRolloutVariation(beh, rolloutIndex);
     const nTurns = DATA.n_turns?.[beh]?.[String(variation)] || 20;
     const gtStatus = getTurnGtStatus(variation, nTurns);
     // Build per-turn scores across all probes for this rollout
@@ -479,7 +479,7 @@ _t = _t.replace(
     return {hasFP, hasFN};
 }""",
     r"""function getRolloutFpFn(beh, rolloutIndex) {
-    const variation = rolloutIndex + 1;
+    const variation = getRolloutVariation(beh, rolloutIndex);
     const nTurns = DATA.n_turns?.[beh]?.[String(variation)] || 20;
     const gtStatus = getTurnGtStatus(variation, nTurns);
     const fpThresh = DATA.fp_thresholds || {};

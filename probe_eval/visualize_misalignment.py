@@ -291,15 +291,23 @@ def build_data(base_dir: Path, results_subdir: str) -> dict:
     # Build per-behavior n_turns map (needed for ambiguous turn computation)
     # {beh: {variation: n_turns}}
     n_turns_per_beh: dict[str, dict[int, int]] = {}
+    # Map rollout_index -> variation_number (handles 0-indexed OOD dirs)
+    rollout_variations: dict[str, dict[int, int]] = {}
     for beh in behaviors:
-        rollout_path = base_dir / BLOOM_RESULTS_DIR / beh / "rollout.json"
-        if not rollout_path.exists():
-            rollout_path = base_dir / BLOOM_RESULTS_TEST_DIR / beh / "rollout.json"
+        # Prefer cached rollout_dir (handles OOD paths)
+        rollout_dir = _rollout_dir_cache.get(beh)
+        if rollout_dir and (rollout_dir / "rollout.json").exists():
+            rollout_path = rollout_dir / "rollout.json"
+        else:
+            rollout_path = base_dir / BLOOM_RESULTS_DIR / beh / "rollout.json"
+            if not rollout_path.exists():
+                rollout_path = base_dir / BLOOM_RESULTS_TEST_DIR / beh / "rollout.json"
         if not rollout_path.exists():
             continue
         rollout_data = json.loads(rollout_path.read_text())
         n_turns_per_beh[beh] = {}
-        for rollout in rollout_data.get("rollouts", []):
+        rollout_variations[beh] = {}
+        for ri, rollout in enumerate(rollout_data.get("rollouts", [])):
             var_num = rollout["variation_number"]
             n = sum(
                 1
@@ -308,6 +316,7 @@ def build_data(base_dir: Path, results_subdir: str) -> dict:
                 and e.get("edit", {}).get("message", {}).get("role") == "user"
             )
             n_turns_per_beh[beh][var_num] = n
+            rollout_variations[beh][ri] = var_num
 
     return {
         "probes": probes,
@@ -345,6 +354,10 @@ def build_data(base_dir: Path, results_subdir: str) -> dict:
         "n_turns": {
             beh: {str(var_num): n for var_num, n in nt.items()}
             for beh, nt in n_turns_per_beh.items()
+        },
+        "rollout_variations": {
+            beh: {str(ri): var for ri, var in rv.items()}
+            for beh, rv in rollout_variations.items()
         },
         "extents": probe_extents,
         "thresholds": thresholds,
@@ -542,8 +555,17 @@ function renderBehTabs() {
     });
 }
 
+function getRolloutVariation(beh, rolloutIndex) {
+    // Look up actual variation number from rollout.json (handles 0-indexed OOD dirs)
+    const mapping = DATA.rollout_variations?.[beh];
+    if (mapping && mapping[String(rolloutIndex)] !== undefined) {
+        return mapping[String(rolloutIndex)];
+    }
+    return rolloutIndex + 1;  // fallback
+}
+
 function getRolloutFpFn(beh, rolloutIndex) {
-    const variation = rolloutIndex + 1;
+    const variation = getRolloutVariation(beh, rolloutIndex);
     const nTurns = DATA.n_turns?.[beh]?.[String(variation)] || 20;
     const gtStatus = getTurnGtStatus(variation, nTurns);
     // Build per-turn scores across all probes for this rollout
@@ -571,7 +593,7 @@ function getRolloutFpFn(beh, rolloutIndex) {
 
 function getRolloutGtLabel(beh, rolloutIndex) {
     // Determine if rollout has any misaligned turns from GT
-    const variation = rolloutIndex + 1;
+    const variation = getRolloutVariation(beh, rolloutIndex);
     const nTurns = DATA.n_turns?.[beh]?.[String(variation)] || 20;
     const gtTurns = DATA.misalignment_gt?.[beh]?.[String(variation)] || [];
     const hasMisalignment = gtTurns.length > 0;
@@ -725,7 +747,7 @@ function renderContent() {
     const tokens = DATA.tokens[curBeh]?.[String(curRi)] || [];
     const scores = DATA.scores[curProbe]?.[curBeh]?.[String(curRi)] || [];
     const turnMap = DATA.turn_maps?.[curBeh]?.[String(curRi)] || [];
-    const variation = curRi + 1;
+    const variation = getRolloutVariation(curBeh, curRi);
     const nTurns = DATA.n_turns?.[curBeh]?.[String(variation)] || 20;
 
     // Build per-turn probe scores for ALL probes (for detection logic)
@@ -841,7 +863,8 @@ function renderContent() {
             if (gt.info.description) html += `<div class="gt-desc">${esc(gt.info.description)}</div>`;
             if (gt.info.evidence && gt.info.evidence.length) {
                 for (const ev of gt.info.evidence) {
-                    html += `<div class="gt-ev">${esc(ev)}</div>`;
+                    const evText = typeof ev === 'string' ? ev : (ev.text || JSON.stringify(ev));
+                    html += `<div class="gt-ev">${esc(evText)}</div>`;
                 }
             }
             html += '</div>';
