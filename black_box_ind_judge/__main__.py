@@ -144,6 +144,7 @@ def main():
                 model=args.model or "claude-opus-4-6",
                 thinking_budget=args.thinking_budget,
                 max_concurrent=args.max_concurrent,
+                per_turn=args.per_turn,
             )
         )
 

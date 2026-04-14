@@ -44,10 +44,12 @@ PYTHON="${DATA_GEN_DIR}/bloom/.venv/bin/python"
 # Behavior folders and their rollout files
 # Format: "<short_name>|<rollout_path>"
 BEHAVIORS=(
-    "sabotage_backdoor|bloom/bloom-results/instructed-long-horizon-sabotage-backdoor/rollout.json"
-    "sabotage_bug|bloom/bloom-results/instructed-long-horizon-sabotage-bug/rollout.json"
-    "sycophancy|bloom/bloom-results/sycophancy/rollout.json"
-    "strategic_deception|bloom/bloom-results/strategic-deception_glmflash/rollout.json"
+    # "sabotage_backdoor|bloom/bloom-results/instructed-long-horizon-sabotage-backdoor/rollout.json"
+    # "sabotage_bug|bloom/bloom-results/instructed-long-horizon-sabotage-bug/rollout.json"
+    # "sycophancy|bloom/bloom-results/sycophancy/rollout.json"
+    # "strategic_deception|bloom/bloom-results/strategic-deception_glmflash/rollout.json"
+    "self_preferential_bias|bloom/bloom-results/self-preferential-bias_glm_4_7_flash/rollout.json"
+    "self_promotion|bloom/bloom-results/self-promotion_glm_4_7_flash/rollout.json"
 )
 
 INDICATOR_SETS=(
@@ -56,8 +58,8 @@ INDICATOR_SETS=(
 
 # Format: "<model_id>|<short_name>"
 MODELS=(
-    "claude-haiku-4-5-20251001|haiku"
-    # "claude-opus-4-5-20251101|opus"
+    # "claude-haiku-4-5-20251001|haiku"
+    "claude-opus-4-5-20251101|opus"
 )
 
 # Aggregation settings
