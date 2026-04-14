@@ -27,6 +27,7 @@ from typing import Any
 import numpy as np
 import torch
 from sklearn.metrics import roc_auc_score
+from tqdm import trange
 
 # Add project root and deception-detection to path
 REPO_ROOT = Path(__file__).parent.parent
@@ -41,6 +42,65 @@ from deception_detection.types import Message, Label
 from deception_detection.scores import Scores
 
 from probe_eval.visualize import build_rollout_html, build_full_html  # noqa: E402
+
+
+# ---------- Bilinear detector support ---------- #
+
+def _is_bilinear_probe(experiment_folder: Path) -> bool:
+    """Check if a probe is bilinear by reading its cfg.yaml."""
+    cfg_path = experiment_folder / "cfg.yaml"
+    if not cfg_path.exists():
+        return False
+    import yaml
+    with open(cfg_path) as f:
+        cfg = yaml.safe_load(f)
+    return cfg.get("method") == "bilinear"
+
+
+def _load_config_as_lr(experiment_folder: Path) -> ExperimentConfig:
+    """Load a bilinear probe's config, overriding method to 'lr' for compatibility."""
+    import yaml
+    cfg_path = experiment_folder / "cfg.yaml"
+    with open(cfg_path) as f:
+        cfg_data = yaml.safe_load(f)
+    cfg_data["method"] = "lr"
+    cfg_data["folder"] = str(experiment_folder)
+    return ExperimentConfig(**cfg_data)
+
+
+def _load_bilinear_detector(experiment_folder: Path):
+    """Load a BilinearDetector from probe/train.py format."""
+    from probe.train import BilinearDetector
+    detector_path = experiment_folder / "detector.pt"
+    return BilinearDetector.load(detector_path)
+
+
+class _BilinearScoreAdapter:
+    """Wraps BilinearDetector to match the .score() API used by evaluate.py.
+
+    The standard LogisticRegressionDetector.score(acts, all_acts=False) returns
+    scores only for detection-masked tokens. We replicate that behavior.
+    """
+
+    def __init__(self, bilinear_detector):
+        self.detector = bilinear_detector
+        self.layers = bilinear_detector.layers
+        # Expose directions-like attribute so cached-activation path doesn't crash
+        self.directions = None
+
+    def score(self, acts: Activations, all_acts: bool = False) -> Scores:
+        """Score activations using bilinear probe, returning Scores object."""
+        det_mask = acts.tokenized_dataset.detection_mask
+        results = []
+        for b in range(acts.all_acts.shape[0]):
+            if all_acts:
+                batch_acts = acts.all_acts[b]  # [seqpos, n_layers, hidden]
+            else:
+                mask = det_mask[b].bool() if det_mask is not None else torch.ones(acts.all_acts.shape[1], dtype=torch.bool)
+                batch_acts = acts.all_acts[b][mask]  # [n_det, n_layers, hidden]
+            token_scores = self.detector.get_score_tensor(batch_acts)  # [n_det]
+            results.append(token_scores)
+        return Scores(scores=results)
 
 
 # ---------- Reasoning-only mask narrowing ---------- #
@@ -259,6 +319,17 @@ def extract_target_dialogue(
             else:
                 content = " ".join(text_parts)
 
+        # Append tool_calls to assistant content (these are the model's actual
+        # tool invocations, stored separately from the content blocks)
+        tool_calls = msg.get("tool_calls", [])
+        if tool_calls and role == "assistant":
+            tc_parts = []
+            for tc in tool_calls:
+                fn = tc.get("function", tc.get("name", "unknown"))
+                args = tc.get("arguments", tc.get("input", {}))
+                tc_parts.append(f"<tool_call>{fn}: {json.dumps(args)}</tool_call>")
+            content = content + "\n" + "\n".join(tc_parts)
+
         if not content.strip():
             continue
 
@@ -429,9 +500,19 @@ def run_evaluation(config: EvalConfig) -> dict[str, Any]:
 
     # 1. Load experiment (detector, tokenizer, model, control scores)
     print(f"Loading experiment from {experiment_folder}")
-    cfg = ExperimentConfig.from_path(experiment_folder)
+    is_bilinear = _is_bilinear_probe(experiment_folder)
+    if is_bilinear:
+        cfg = _load_config_as_lr(experiment_folder)
+    else:
+        cfg = ExperimentConfig.from_path(experiment_folder)
+
     experiment = Experiment(cfg)
-    detector = experiment.get_detector()
+
+    if is_bilinear:
+        bilinear_det = _load_bilinear_detector(experiment_folder)
+        detector = _BilinearScoreAdapter(bilinear_det)
+    else:
+        detector = experiment.get_detector()
 
     # Load control scores for FPR-based thresholds
     control_scores_by_prompt = None
@@ -829,6 +910,7 @@ class BatchEvalConfig:
     all_negative: bool = False
     skip_existing: bool = False
     cached_activations_dir: str | None = None
+    batch_size: int = 4
 
 
 def _load_rollout_dialogues(
@@ -903,7 +985,7 @@ def _load_rollout_dialogues(
 
 
 def _score_and_save(
-    detector: LogisticRegressionDetector,
+    detector: Any,  # LogisticRegressionDetector or _BilinearScoreAdapter
     acts_list: list[Activations | None],
     toks_list: list[TokenizedDataset | None],
     dialogues: list[list[Message]],
@@ -1049,6 +1131,78 @@ def _score_and_save(
     return result
 
 
+def _batched_extract_activations(
+    dialogues: list[list[Message]],
+    model: Any,
+    tokenizer: Any,
+    batch_size: int,
+    layers: list[int] | None,
+    padding: dict[str, dict[str, int]],
+    template_kwargs: dict,
+    reasoning_only: bool,
+) -> tuple[list[Activations | None], list[TokenizedDataset | None]]:
+    """Batched activation extraction with length bucketing.
+
+    Dialogues are sorted by approximate length, processed in chunks of
+    batch_size in a single forward pass per chunk, then unpacked back into
+    original order. Length-sorting reduces padding waste; batching reduces
+    per-call GPU/CPU overhead.
+
+    On chunk failure, all dialogues in that chunk are marked None so the
+    caller can skip them individually.
+    """
+    n = len(dialogues)
+    acts_list: list[Activations | None] = [None] * n
+    toks_list: list[TokenizedDataset | None] = [None] * n
+
+    # from_dialogue_list asserts all dialogues in a batch share the same
+    # "ends with assistant?" value, so stratify by that before length-sort.
+    lengths = [sum(len(m.content) for m in d) for d in dialogues]
+    assistant_group = [i for i in range(n) if dialogues[i] and dialogues[i][-1].role == "assistant"]
+    other_group = [i for i in range(n) if not (dialogues[i] and dialogues[i][-1].role == "assistant")]
+    assistant_group.sort(key=lambda i: lengths[i])
+    other_group.sort(key=lambda i: lengths[i])
+    # Build one flat chunk schedule that respects both grouping + length ordering
+    all_chunks: list[list[int]] = []
+    for group in (assistant_group, other_group):
+        for s in range(0, len(group), batch_size):
+            all_chunks.append(group[s:s + batch_size])
+
+    for chunk_i in trange(len(all_chunks), desc="Extracting activations (batched)"):
+        chunk_idx = all_chunks[chunk_i]
+        chunk_start = chunk_i  # for error-reporting only
+        chunk_dialogues = [dialogues[i] for i in chunk_idx]
+        try:
+            toks = TokenizedDataset.from_dialogue_list(
+                dialogues=chunk_dialogues,
+                tokenizer=tokenizer,
+                padding=padding,
+                template_kwargs=template_kwargs,
+            )
+            if reasoning_only:
+                narrow_detection_mask_to_reasoning(toks, tokenizer)
+            acts = Activations.from_model(
+                model, toks, batch_size=len(chunk_dialogues), layers=layers,
+            )
+            for local_i, orig_i in enumerate(chunk_idx):
+                acts_list[orig_i] = acts[local_i:local_i + 1]
+                toks_list[orig_i] = toks[local_i:local_i + 1]
+        except Exception:
+            import traceback
+            print(f"  Error extracting activations for chunk starting at {chunk_start} "
+                  f"(original indices {chunk_idx}):")
+            traceback.print_exc()
+            for orig_i in chunk_idx:
+                acts_list[orig_i] = None
+                toks_list[orig_i] = None
+        # Release fragmented GPU memory between chunks — prior-chunk peak
+        # allocations can otherwise persist and block larger later chunks.
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    return acts_list, toks_list
+
+
 def run_batch_evaluation(config: BatchEvalConfig) -> list[dict[str, Any]]:
     """
     Evaluate multiple probes across multiple rollout dirs with a single model load.
@@ -1060,15 +1214,23 @@ def run_batch_evaluation(config: BatchEvalConfig) -> list[dict[str, Any]]:
 
     # 1. Load all detectors and collect all needed layers
     print("Loading detectors...")
-    detectors: list[tuple[str, LogisticRegressionDetector, list[int]]] = []
+    detectors: list[tuple[str, Any, list[int]]] = []
     all_layers: set[int] = set()
 
     for folder in config.experiment_folders:
-        cfg = ExperimentConfig.from_path(Path(folder))
-        exp = Experiment(cfg)
-        det = exp.get_detector()
-        detectors.append((folder, det, cfg.detect_layers))
-        all_layers.update(cfg.detect_layers)
+        is_bilinear = _is_bilinear_probe(Path(folder))
+        if is_bilinear:
+            cfg = _load_config_as_lr(Path(folder))
+            bilinear_det = _load_bilinear_detector(Path(folder))
+            det = _BilinearScoreAdapter(bilinear_det)
+            detectors.append((folder, det, cfg.detect_layers))
+            all_layers.update(cfg.detect_layers)
+        else:
+            cfg = ExperimentConfig.from_path(Path(folder))
+            exp = Experiment(cfg)
+            det = exp.get_detector()
+            detectors.append((folder, det, cfg.detect_layers))
+            all_layers.update(cfg.detect_layers)
 
     all_layers_sorted = sorted(all_layers)
     model_name = ExperimentConfig.from_path(Path(config.experiment_folders[0])).model_name
@@ -1143,29 +1305,17 @@ def run_batch_evaluation(config: BatchEvalConfig) -> list[dict[str, Any]]:
         except Exception:
             pass
 
-        # 4. Extract activations at all layers (one forward pass per dialogue)
-        acts_list: list[Activations | None] = []
-        toks_list: list[TokenizedDataset | None] = []
-
-        for i, dialogue in enumerate(dialogues):
-            try:
-                toks = TokenizedDataset.from_dialogue_list(
-                    dialogues=[dialogue], tokenizer=tokenizer,
-                    padding=default_padding, template_kwargs=template_kwargs,
-                )
-                if config.reasoning_only:
-                    narrow_detection_mask_to_reasoning(toks, tokenizer)
-                acts = Activations.from_model(
-                    model, toks, batch_size=1, layers=all_layers_sorted,
-                )
-                acts_list.append(acts)
-                toks_list.append(toks)
-            except Exception:
-                import traceback
-                print(f"  Error extracting activations for dialogue {i} (rollout {rollout_indices[i]}):")
-                traceback.print_exc()
-                acts_list.append(None)
-                toks_list.append(None)
+        # 4. Extract activations at all layers (batched + length-bucketed)
+        acts_list, toks_list = _batched_extract_activations(
+            dialogues=dialogues,
+            model=model,
+            tokenizer=tokenizer,
+            batch_size=config.batch_size,
+            layers=all_layers_sorted,
+            padding=default_padding,
+            template_kwargs=template_kwargs,
+            reasoning_only=config.reasoning_only,
+        )
 
         # 5. Score with each detector (only those that need it)
         for folder, det, det_layers in needed:
@@ -1261,6 +1411,7 @@ def main():
             all_negative=args.all_negative,
             skip_existing=args.skip_existing,
             cached_activations_dir=args.cached_activations_dir,
+            batch_size=args.batch_size,
         )
         run_batch_evaluation(config)
 

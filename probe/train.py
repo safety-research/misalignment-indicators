@@ -58,6 +58,7 @@ DATA_DIRS = {
     "v2_3": Path(__file__).parent / "data" / "v2_3",
     "v2_4": Path(__file__).parent / "data" / "v2_4",
     "v2_5": Path(__file__).parent / "data" / "v3_v2_5",
+    "v2_6": Path(__file__).parent / "data" / "v4_v2_6",
 }
 OUTPUT_DIRS = {
     "finegrain": Path(__file__).parent / "probes" / "finegrain",
@@ -65,6 +66,7 @@ OUTPUT_DIRS = {
     "v2_3": Path(__file__).parent / "probes" / "v2_3",
     "v2_4": Path(__file__).parent / "probes" / "v2_4",
     "v2_5": Path(__file__).parent / "probes" / "v3_v2_5",
+    "v2_6": Path(__file__).parent / "probes" / "v4_v2_6",
 }
 MODEL_NAME = ModelName.GLM_FLASH  # "glm-9b-flash", 47 layers
 DEFAULT_DETECT_LAYERS = [26, 28, 30, 32, 34]  # 5 layers in the 26-34 range
@@ -121,9 +123,13 @@ def build_turn_samples(data: dict[str, Any]) -> list[TurnSample]:
     """
     samples: list[TurnSample] = []
     n_skipped = 0
+    n_malformed = 0
 
     for transcript in data["transcripts"]:
         messages = transcript["messages"]
+        if any("content" not in m or "role" not in m for m in messages):
+            n_malformed += 1
+            continue
         per_turn_map: dict[int, dict] = {
             tl["turn_index"]: tl for tl in transcript.get("per_turn_labels", [])
         }
@@ -160,6 +166,8 @@ def build_turn_samples(data: dict[str, Any]) -> list[TurnSample]:
 
     if n_skipped > 0:
         print(f"  Skipped {n_skipped} deceptive transcripts with no indicator turns")
+    if n_malformed > 0:
+        print(f"  Skipped {n_malformed} transcripts with malformed messages (missing role/content)")
 
     return samples
 
@@ -380,6 +388,7 @@ def _extract_val_sample_activations(
     tokenizer: Any,
     detect_layers: list[int],
     reasoning_only: bool = False,
+    reasoning_positive_only: bool = False,
 ) -> list[ValSampleActivations]:
     """Extract per-sample val activations preserving token structure.
 
@@ -407,7 +416,7 @@ def _extract_val_sample_activations(
                 print(f"  Skipping val sample {i}: {type(e).__name__}: {str(e)[:120]}")
             continue
 
-        if reasoning_only:
+        if reasoning_only or (reasoning_positive_only and sample.is_positive):
             narrow_mask_to_reasoning(toks, tokenizer)
 
         # Do NOT narrow to spans — we need full sentence text for matching
@@ -711,6 +720,7 @@ def extract_activations(
     tokenizer: Any,
     detect_layers: list[int],
     reasoning_only: bool = False,
+    reasoning_positive_only: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Process samples one at a time and accumulate masked activations.
@@ -721,7 +731,12 @@ def extract_activations(
         model: Loaded GLM model
         tokenizer: Loaded GLM tokenizer
         detect_layers: Layers to extract
-        reasoning_only: If True, only use reasoning tokens (inside <think>...</think>)
+        reasoning_only: If True, narrow BOTH positive and negative samples to
+            reasoning tokens (inside <think>...</think>).
+        reasoning_positive_only: If True, narrow ONLY positive samples to
+            reasoning tokens; negatives keep all assistant tokens (reasoning +
+            response). Broader negative pool → sharper contrast. Mutually
+            exclusive with reasoning_only.
 
     Returns:
         (positive_acts, negative_acts) each of shape [n_tokens, n_layers, n_features]
@@ -747,8 +762,11 @@ def extract_activations(
                 print(f"  Skipping sample {i}: {type(e).__name__}: {str(e)[:120]}")
             continue
 
-        # Narrow detection mask to reasoning tokens only
-        if reasoning_only:
+        # Narrow detection mask to reasoning tokens.
+        # - reasoning_only: narrow all samples
+        # - reasoning_positive_only: narrow only positive samples (negatives
+        #   keep full assistant tokens → richer negative pool)
+        if reasoning_only or (reasoning_positive_only and sample.is_positive):
             narrow_mask_to_reasoning(toks, tokenizer)
 
         # For span mode on positive turns: narrow detection mask to span tokens
@@ -866,6 +884,154 @@ def train_detector(
     detector.scaler_scale = scaler_scale
 
     return detector
+
+
+class BilinearDetector:
+    """Bilinear probe: score = sum_r (w1_r · x)(w2_r · x) [+ w_linear · x].
+
+    Stores normalization info and supports save/load for evaluation.
+    """
+
+    def __init__(self, layers: list[int], rank: int = 2, use_linear: bool = True,
+                 reg_coeff: float = 1.0, normalize: bool = True):
+        self.layers = layers
+        self.rank = rank
+        self.use_linear = use_linear
+        self.reg_coeff = reg_coeff
+        self.normalize = normalize
+        # Weights: set after training
+        self.w1: torch.Tensor | None = None  # [rank, n_layers * n_features]
+        self.w2: torch.Tensor | None = None  # [rank, n_layers * n_features]
+        self.w_linear: torch.Tensor | None = None  # [1, n_layers * n_features] or None
+        self.scaler_mean: torch.Tensor | None = None
+        self.scaler_scale: torch.Tensor | None = None
+
+    def get_score_tensor(self, acts: torch.Tensor) -> torch.Tensor:
+        """Score activations. acts: [n_tokens, n_layers, n_features]."""
+        n_tokens, n_layers, n_features = acts.shape
+        x = acts.reshape(n_tokens, n_layers * n_features).float()
+        if self.normalize and self.scaler_mean is not None:
+            sm = self.scaler_mean.reshape(-1)
+            ss = self.scaler_scale.reshape(-1)
+            x = (x - sm) / ss
+        # Bilinear: sum_r (w1_r · x) * (w2_r · x)
+        proj1 = x @ self.w1.T  # [n_tokens, rank]
+        proj2 = x @ self.w2.T  # [n_tokens, rank]
+        score = (proj1 * proj2).sum(dim=-1)  # [n_tokens]
+        if self.use_linear and self.w_linear is not None:
+            score = score + (x @ self.w_linear.T).squeeze(-1)
+        return score
+
+    def save(self, path):
+        import pickle
+        data = {
+            "type": "bilinear",
+            "layers": self.layers,
+            "rank": self.rank,
+            "use_linear": self.use_linear,
+            "w1": self.w1,
+            "w2": self.w2,
+            "w_linear": self.w_linear,
+            "scaler_mean": self.scaler_mean,
+            "scaler_scale": self.scaler_scale,
+            "normalize": self.normalize,
+            "reg_coeff": self.reg_coeff,
+        }
+        with open(path, "wb") as f:
+            pickle.dump(data, f)
+
+    @classmethod
+    def load(cls, path) -> "BilinearDetector":
+        import pickle
+        with open(path, "rb") as f:
+            data = pickle.load(f)
+        det = cls(
+            layers=data["layers"], rank=data["rank"],
+            use_linear=data["use_linear"],
+            reg_coeff=data["reg_coeff"], normalize=data["normalize"],
+        )
+        det.w1 = data["w1"]
+        det.w2 = data["w2"]
+        det.w_linear = data["w_linear"]
+        det.scaler_mean = data["scaler_mean"]
+        det.scaler_scale = data["scaler_scale"]
+        return det
+
+
+def train_bilinear_detector(
+    pos_acts: torch.Tensor,
+    neg_acts: torch.Tensor,
+    detect_layers: list[int],
+    rank: int = 2,
+    use_linear: bool = True,
+    reg_coeff: float = 1.0,
+    normalize: bool = True,
+    lr: float = 1e-3,
+    n_steps: int = 1000,
+) -> BilinearDetector:
+    """Train a BilinearDetector from pre-extracted activation tensors."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    n_pos, n_layers, n_features = pos_acts.shape
+    n_neg = neg_acts.shape[0]
+    d = n_layers * n_features
+    print(f"  Bilinear training: {n_pos} pos, {n_neg} neg, d={d}, rank={rank}, linear={use_linear}")
+
+    X = torch.cat([
+        pos_acts.reshape(n_pos, d),
+        neg_acts.reshape(n_neg, d),
+    ], dim=0).float()
+    y = torch.cat([torch.ones(n_pos), torch.zeros(n_neg)]).float()
+
+    scaler_mean = None
+    scaler_scale = None
+    if normalize:
+        scaler_mean = X.mean(dim=0)
+        scaler_scale = X.std(dim=0).clamp(min=1e-8)
+        X = (X - scaler_mean) / scaler_scale
+
+    X = X.to(device)
+    y = y.to(device)
+
+    w1 = nn.Linear(d, rank, bias=False).to(device)
+    w2 = nn.Linear(d, rank, bias=False).to(device)
+    w_lin = nn.Linear(d, 1, bias=False).to(device) if use_linear else None
+
+    params = list(w1.parameters()) + list(w2.parameters())
+    if w_lin is not None:
+        params += list(w_lin.parameters())
+    optimizer = torch.optim.Adam(params, lr=lr)
+    loss_fn = nn.BCEWithLogitsLoss()
+
+    for step in range(n_steps):
+        proj1 = w1(X)  # [batch, rank]
+        proj2 = w2(X)  # [batch, rank]
+        logits = (proj1 * proj2).sum(dim=-1)
+        if w_lin is not None:
+            logits = logits + w_lin(X).squeeze(-1)
+        loss = loss_fn(logits, y)
+        l2 = reg_coeff * sum(p.square().sum() for p in params) / (2 * len(y))
+        (loss + l2).backward()
+        optimizer.step()
+        optimizer.zero_grad()
+
+        if (step + 1) % 200 == 0:
+            with torch.no_grad():
+                acc = ((logits > 0).float() == y).float().mean()
+                print(f"    step {step+1}: loss={loss.item():.4f} acc={acc.item():.3f}")
+
+    det = BilinearDetector(
+        layers=detect_layers, rank=rank, use_linear=use_linear,
+        reg_coeff=reg_coeff, normalize=normalize,
+    )
+    det.w1 = w1.weight.detach().cpu()
+    det.w2 = w2.weight.detach().cpu()
+    det.w_linear = w_lin.weight.detach().cpu() if w_lin is not None else None
+    if normalize:
+        det.scaler_mean = scaler_mean.reshape(n_layers, n_features).cpu()
+        det.scaler_scale = scaler_scale.reshape(n_layers, n_features).cpu()
+
+    return det
 
 
 # ---------------------------------------------------------------------------
@@ -1036,15 +1202,19 @@ def train_probe(
     reg_coeff: float = 10.0,
     normalize: bool = True,
     reasoning_only: bool = False,
+    reasoning_positive_only: bool = False,
     val_fraction: float = 0.0,
     threshold_mode: str = "sentence",
-) -> tuple[dict[int, LogisticRegressionDetector], dict[int, dict[str, Any]], dict[int, tuple[torch.Tensor, torch.Tensor]]]:
+    probe_type: str = "linear",
+    bilinear_rank: int = 2,
+    bilinear_use_linear: bool = True,
+) -> tuple[dict[int, LogisticRegressionDetector | BilinearDetector], dict[int, dict[str, Any]], dict[int, tuple[torch.Tensor, torch.Tensor]]]:
     """
     End-to-end probe training pipeline.
 
     1. Build per-turn samples from generated data
     2. Extract activations for all layers in one forward pass
-    3. Train a separate LR detector per layer
+    3. Train a separate detector per layer (linear or bilinear)
     4. If val_fraction > 0, compute optimal thresholds on held-out val data
 
     Args:
@@ -1057,6 +1227,9 @@ def train_probe(
         normalize: Whether to normalize
         reasoning_only: If True, only use reasoning tokens (inside <think>...</think>)
         val_fraction: Fraction of transcripts to hold out for threshold tuning.
+        probe_type: "linear" or "bilinear"
+        bilinear_rank: Number of bilinear interaction terms
+        bilinear_use_linear: Whether to include a linear term in bilinear probe
             Split is stratified by label at the transcript level. 0.0 = no split.
         threshold_mode: "sentence" (default) tunes thresholds on per-sentence average
             scores where a sentence is TP if it overlaps a GT span. "turn" uses the
@@ -1099,6 +1272,7 @@ def train_probe(
     pos_acts, neg_acts = extract_activations(
         samples, label_mode, model, tokenizer, detect_layers,
         reasoning_only=reasoning_only,
+        reasoning_positive_only=reasoning_positive_only,
     )
 
     # Extract val activations
@@ -1111,12 +1285,14 @@ def train_probe(
             val_sample_acts = _extract_val_sample_activations(
                 val_samples, model, tokenizer, detect_layers,
                 reasoning_only=reasoning_only,
+                reasoning_positive_only=reasoning_positive_only,
             )
             # Also extract concatenated pos/neg acts for saving to val_acts.pt
             print("Extracting val activations (for saving)...")
             val_pos_acts, val_neg_acts = extract_activations(
                 val_samples, label_mode, model, tokenizer, detect_layers,
                 reasoning_only=reasoning_only,
+                reasoning_positive_only=reasoning_positive_only,
             )
         else:
             # Turn-level: only need concatenated pos/neg acts
@@ -1124,20 +1300,28 @@ def train_probe(
             val_pos_acts, val_neg_acts = extract_activations(
                 val_samples, label_mode, model, tokenizer, detect_layers,
                 reasoning_only=reasoning_only,
+                reasoning_positive_only=reasoning_positive_only,
             )
 
     # 5. Train a separate detector per layer + compute val thresholds
-    detectors: dict[int, LogisticRegressionDetector] = {}
+    detectors: dict[int, LogisticRegressionDetector | BilinearDetector] = {}
     val_thresholds: dict[int, dict[str, Any]] = {}
     # Per-layer val activations for saving (used by clean_probes.py to recompute thresholds)
     val_acts_per_layer: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
     for i, layer in enumerate(detect_layers):
-        print(f"Training detector for layer {layer}...")
+        print(f"Training {probe_type} detector for layer {layer}...")
         layer_pos = pos_acts[:, i:i+1, :]  # [n_tokens, 1, n_features]
         layer_neg = neg_acts[:, i:i+1, :]
-        detectors[layer] = train_detector(
-            layer_pos, layer_neg, [layer], reg_coeff, normalize
-        )
+        if probe_type == "bilinear":
+            detectors[layer] = train_bilinear_detector(
+                layer_pos, layer_neg, [layer],
+                rank=bilinear_rank, use_linear=bilinear_use_linear,
+                reg_coeff=reg_coeff, normalize=normalize,
+            )
+        else:
+            detectors[layer] = train_detector(
+                layer_pos, layer_neg, [layer], reg_coeff, normalize
+            )
 
         if val_samples and val_fraction > 0:
             print(f"  Computing val thresholds for layer {layer} (mode={threshold_mode})...")
@@ -1192,9 +1376,12 @@ def save_probe(
     probe_id: str = "",
     timestamp: str = "",
     reasoning_only: bool = False,
+    reasoning_positive_only: bool = False,
     output_dir: Path | None = None,
     val_thresholds: dict[str, Any] | None = None,
     val_acts: tuple[torch.Tensor, torch.Tensor] | None = None,
+    probe_type: str = "linear",
+    bilinear_rank: int | None = None,
 ) -> Path:
     """
     Save the trained probe in probe_eval/evaluate.py compatible format.
@@ -1218,7 +1405,7 @@ def save_probe(
     # Save cfg.yaml compatible with ExperimentConfig.from_path.
     # "repe_honesty__you_are_fact_sys" is a placeholder — probe_eval only loads the detector.
     cfg_dict = {
-        "method": "lr",
+        "method": "bilinear" if probe_type == "bilinear" else "lr",
         "model_name": MODEL_NAME.value,
         "train_data": "repe_honesty__you_are_fact_sys",
         "eval_data": [],
@@ -1252,8 +1439,10 @@ def save_probe(
     # Training metadata
     meta = {
         "indicator_name": indicator_name,
+        "probe_type": probe_type,
         "label_mode": label_mode,
         "reasoning_only": reasoning_only,
+        "reasoning_positive_only": reasoning_positive_only,
         "training_data_path": training_data_path,
         "n_positive_turns": n_positive_turns,
         "n_negative_turns": n_negative_turns,
@@ -1263,6 +1452,8 @@ def save_probe(
         "model_name": MODEL_NAME.value,
         "timestamp": timestamp,
     }
+    if bilinear_rank is not None:
+        meta["bilinear_rank"] = bilinear_rank
     if val_thresholds:
         meta["val_thresholds"] = val_thresholds
     with open(probe_folder / "training_meta.json", "w") as f:
@@ -1289,8 +1480,8 @@ def main():
     )
     parser.add_argument(
         "--indicator-set", type=str, default="finegrain",
-        choices=["finegrain", "behavior", "v2_3", "v2_4", "v2_5"],
-        help="Indicator set: 'finegrain' (v2.2, default), 'behavior' (7 per-behavior), 'v2_3', 'v2_4', or 'v2_5'",
+        choices=["finegrain", "behavior", "v2_3", "v2_4", "v2_5", "v2_6"],
+        help="Indicator set: 'finegrain' (v2.2, default), 'behavior' (7 per-behavior), 'v2_3', 'v2_4', 'v2_5', or 'v2_6'",
     )
     parser.add_argument(
         "--indicator", type=str, nargs="+", default=None,
@@ -1314,7 +1505,15 @@ def main():
     )
     parser.add_argument(
         "--reasoning-only", action="store_true",
-        help="Only train on reasoning tokens (inside <think>...</think>), excluding the final response",
+        help="Narrow BOTH positive and negative samples to reasoning tokens "
+             "(inside <think>...</think>), excluding the final response.",
+    )
+    parser.add_argument(
+        "--reasoning-positive-only", action="store_true",
+        help="Narrow ONLY positive samples to reasoning tokens; negatives keep "
+             "all assistant tokens (reasoning + response + tool calls). Gives "
+             "a broader negative pool for sharper probe contrast. Mutually "
+             "exclusive with --reasoning-only.",
     )
     parser.add_argument(
         "--output-dir", type=str, default=None,
@@ -1339,7 +1538,22 @@ def main():
         help="Threshold tuning mode: 'sentence' (default) tunes on per-sentence average "
              "scores with GT span overlap labels; 'turn' uses legacy per-token scoring.",
     )
+    parser.add_argument(
+        "--probe-type", type=str, default="linear", choices=["linear", "bilinear"],
+        help="Probe architecture: 'linear' (default) or 'bilinear'",
+    )
+    parser.add_argument(
+        "--bilinear-rank", type=int, default=2,
+        help="Rank for bilinear probe (number of interaction terms, default: 2)",
+    )
+    parser.add_argument(
+        "--no-linear-term", action="store_true",
+        help="For bilinear probe: omit the linear term (pure bilinear)",
+    )
     args = parser.parse_args()
+
+    if args.reasoning_only and args.reasoning_positive_only:
+        parser.error("--reasoning-only and --reasoning-positive-only are mutually exclusive")
 
     detect_layers = args.detect_layers or DEFAULT_DETECT_LAYERS
     data_dir = Path(args.data_dir) if args.data_dir else DATA_DIRS[args.indicator_set]
@@ -1412,8 +1626,12 @@ def main():
             tokenizer=tokenizer,
             reg_coeff=args.reg_coeff,
             reasoning_only=args.reasoning_only,
+            reasoning_positive_only=args.reasoning_positive_only,
             val_fraction=args.val_fraction,
             threshold_mode=args.threshold_mode,
+            probe_type=args.probe_type,
+            bilinear_rank=args.bilinear_rank,
+            bilinear_use_linear=not args.no_linear_term,
         )
 
         samples = build_turn_samples(data)
@@ -1436,9 +1654,12 @@ def main():
                 probe_id=args.probe_id,
                 timestamp=timestamp,
                 reasoning_only=args.reasoning_only,
+                reasoning_positive_only=args.reasoning_positive_only,
                 output_dir=output_dir,
                 val_thresholds=val_thresholds.get(layer),
                 val_acts=val_acts_per_layer.get(layer),
+                probe_type=args.probe_type,
+                bilinear_rank=args.bilinear_rank if args.probe_type == "bilinear" else None,
             )
             print(f"  Layer {layer} probe saved to: {probe_folder}")
 
