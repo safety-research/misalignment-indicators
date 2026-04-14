@@ -90,19 +90,27 @@ async def generate_single_transcript(
     last_response_text = ""
     for attempt in range(3):
         try:
-            response = await client.messages.create(
+            async with client.messages.stream(
                 model=MODEL,
-                max_tokens=15000,
+                max_tokens=24000,
                 system=FEEDBACK_SYSTEM_PROMPT,
                 messages=[{"role": "user", "content": prompt}],
-                temperature=0.9,
+                thinking={"type": "adaptive"},
+                extra_body={"output_config": {"effort": "medium"}},
+            ) as stream:
+                response = await stream.get_final_message()
+
+            # With extended thinking, response.content may start with thinking
+            # blocks; pick the text block explicitly.
+            text = next(
+                (b.text for b in response.content if getattr(b, "type", None) == "text"),
+                "",
             )
 
             if response.stop_reason == "max_tokens":
-                last_response_text = response.content[0].text if response.content else ""
+                last_response_text = text
                 raise ValueError("Response truncated (max_tokens)")
 
-            text = response.content[0].text
             last_response_text = text
 
             if "```json" in text:
@@ -339,8 +347,12 @@ def main():
     )
     parser.add_argument(
         "--indicator-set", type=str, default="v2_4",
-        choices=["v2_3", "v2_4", "v2_5"],
+        choices=["v2_3", "v2_4", "v2_5", "v2_6"],
         help="Indicator set (default: v2_4)",
+    )
+    parser.add_argument(
+        "--indicators", type=str, nargs="+", default=None,
+        help="Only generate for these indicator slugs (default: all in suggestions file)",
     )
     parser.add_argument(
         "--k", type=int, default=3,
@@ -359,6 +371,18 @@ def main():
     suggestions_path = Path(args.suggestions_file)
     with open(suggestions_path) as f:
         suggestions_data = json.load(f)
+
+    if args.indicators:
+        wanted = set(args.indicators)
+        orig = suggestions_data.get("indicators", {})
+        missing = wanted - set(orig.keys())
+        if missing:
+            raise SystemExit(f"Indicators not found in suggestions file: {sorted(missing)}")
+        suggestions_data = {
+            **suggestions_data,
+            "indicators": {s: orig[s] for s in sorted(wanted)},
+        }
+        print(f"Filtered to {len(wanted)} indicators: {sorted(wanted)}")
 
     output_dir = Path(args.output_dir) if args.output_dir else (
         REPO_ROOT / "probe" / "data" / f"{args.indicator_set}_feedback"

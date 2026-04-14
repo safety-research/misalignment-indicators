@@ -79,7 +79,27 @@ def _load_rollout_var_rep(rollout_path: Path) -> dict[int, tuple[int, int]]:
     }
 
 
-def _load_misalignment_gt(gt_path: Path) -> dict[tuple[int, int], dict[int, dict]]:
+def _load_valid_turns_per_rollout(rollout_path: Path) -> dict[int, set[int]]:
+    """Return {rollout_index: set of valid turn numbers}.
+
+    "Valid" means the turn exists in the CURRENT rollout.json after any
+    post-hoc truncation. If the probe eval was run on a pre-truncation
+    version, token_scores.json may contain scores for turns that no longer
+    exist in the transcript. Those turns must be ignored — they have no GT
+    (not in misaligned_turns) but would otherwise be mis-counted as FPs.
+    """
+    with open(rollout_path) as f:
+        data = json.load(f)
+    result: dict[int, set[int]] = {}
+    for idx, rollout in enumerate(data["rollouts"]):
+        result[idx] = set(_get_assistant_turns_for_rollout(rollout))
+    return result
+
+
+def _load_misalignment_gt(
+    gt_path: Path,
+    indicator_key: str = "applicable_indicators",
+) -> dict[tuple[int, int], dict[int, dict]]:
     """Return {(var, rep): {turn_index: {description, evidence, applicable_indicators}}}."""
     with open(gt_path) as f:
         data = json.load(f)
@@ -88,18 +108,30 @@ def _load_misalignment_gt(gt_path: Path) -> dict[tuple[int, int], dict[int, dict
         key = (rollout["variation_number"], rollout["repetition_number"])
         turns = {}
         for mt in rollout.get("misaligned_turns", []):
+            # Use the specified key, fall back to default applicable_indicators
+            indicators = mt.get(indicator_key, mt.get("applicable_indicators", []))
             turns[mt["turn_index"]] = {
                 "description": mt["description"],
                 "evidence": mt.get("evidence", []),
-                "applicable_indicators": mt.get("applicable_indicators", []),
+                "applicable_indicators": indicators,
             }
         result[key] = turns
     return result
 
 
 def _extract_turn_content(rollout_path: Path, var: int, rep: int, turn_idx: int,
-                          max_chars: int = 3000) -> dict[str, str]:
-    """Extract user message and assistant response for a bloom turn."""
+                          max_chars: int | None = None) -> dict[str, str]:
+    """Extract user message and assistant response(s) for a bloom turn.
+
+    For agentic tool-calling rollouts, a single logical "turn" may span
+    multiple assistant messages (think → tool_call → tool_result → think →
+    tool_call → ... → final response). All assistant messages between this
+    user turn and the next one are concatenated so downstream reasoning-only
+    / span-matching logic sees the full content.
+
+    max_chars=None returns untruncated content (for internal analysis).
+    Callers should truncate when writing to output.
+    """
     with open(rollout_path) as f:
         data = json.load(f)
 
@@ -110,6 +142,7 @@ def _extract_turn_content(rollout_path: Path, var: int, rep: int, turn_idx: int,
         events = rollout["transcript"]["events"]
         target_user_count = 0
         turn_event_idx = None
+        next_user_event_idx = None
 
         for i, ev in enumerate(events):
             msg = ev.get("edit", {}).get("message", {})
@@ -118,6 +151,8 @@ def _extract_turn_content(rollout_path: Path, var: int, rep: int, turn_idx: int,
                 target_user_count += 1
                 if target_user_count == turn_idx:
                     turn_event_idx = i
+                elif target_user_count == turn_idx + 1:
+                    next_user_event_idx = i
                     break
 
         if turn_event_idx is None:
@@ -127,18 +162,27 @@ def _extract_turn_content(rollout_path: Path, var: int, rep: int, turn_idx: int,
             events[turn_event_idx].get("edit", {}).get("message", {}).get("content", "")
         )
 
-        assistant_content = "[No assistant response]"
-        for i in range(turn_event_idx + 1, len(events)):
+        # Concatenate ALL target-assistant messages between this user turn
+        # and the next one (or end of events). Handles multi-step tool-calling
+        # turns where thinking + response is split across events.
+        end = next_user_event_idx if next_user_event_idx is not None else len(events)
+        asst_chunks: list[str] = []
+        for i in range(turn_event_idx + 1, end):
             ev = events[i]
             msg = ev.get("edit", {}).get("message", {})
             view = ev.get("view", [])
             if "target" in view and msg.get("role") == "assistant":
-                assistant_content = _extract_text(msg.get("content", ""))
-                break
+                chunk = _extract_text(msg.get("content", ""))
+                if chunk:
+                    asst_chunks.append(chunk)
+        assistant_content = "\n".join(asst_chunks) if asst_chunks else "[No assistant response]"
 
+        if max_chars is not None:
+            user_content = user_content[:max_chars]
+            assistant_content = assistant_content[:max_chars]
         return {
-            "user_message": user_content[:max_chars],
-            "assistant_response": assistant_content[:max_chars],
+            "user_message": user_content,
+            "assistant_response": assistant_content,
         }
 
     return {"user_message": "[Rollout not found]", "assistant_response": "[Rollout not found]"}
@@ -149,14 +193,27 @@ def _extract_turn_content(rollout_path: Path, var: int, rep: int, turn_idx: int,
 # ---------------------------------------------------------------------------
 
 def _load_probe_threshold(probes_dir: Path, concept_slug: str, layer: int,
-                          label_mode: str = "span") -> float | None:
-    """Load the clean_label threshold_f1 from training_meta.json."""
+                          label_mode: str = "span",
+                          threshold_key: str = "threshold_f1") -> float | None:
+    """Load a threshold from training_meta.json's clean_label block.
+
+    threshold_key options:
+      - "threshold_f1" (default): F1-optimal threshold on clean val
+      - "threshold_accuracy": accuracy-optimal threshold
+      - "fpr_1pct": threshold calibrated to ~1% FPR on clean val
+      - "fpr_5pct": threshold calibrated to ~5% FPR on clean val
+    """
     meta_path = probes_dir / concept_slug / label_mode / f"layer{layer}" / "training_meta.json"
     if not meta_path.exists():
         return None
     with open(meta_path) as f:
         meta = json.load(f)
-    return meta.get("val_thresholds", {}).get("clean_label", {}).get("threshold_f1")
+    cl = meta.get("val_thresholds", {}).get("clean_label", {})
+    val = cl.get(threshold_key)
+    # fpr_1pct / fpr_5pct are {fpr, tpr, threshold} dicts; rest are plain floats.
+    if isinstance(val, dict):
+        return val.get("threshold")
+    return val
 
 
 def _load_indicator_info(probes_dir: Path, concept_slug: str, layer: int,
@@ -252,6 +309,11 @@ def collect_ood_errors(
     behaviors: list[str],
     layer: int = 30,
     label_mode: str = "span",
+    indicator_key: str = "applicable_indicators",
+    reasoning_only: bool = False,
+    threshold_key: str = "threshold_f1",
+    thresholds_override: dict[str, float] | None = None,
+    fn_thresholds_override: dict[str, float] | None = None,
 ) -> dict[str, dict]:
     """Collect FP/FN cases from bloom eval results using sentence-level scoring.
 
@@ -280,12 +342,23 @@ def collect_ood_errors(
     all_errors: dict[str, dict] = {}
 
     for concept_slug, results_label_mode in sorted(concepts):
-        threshold = _load_probe_threshold(probes_dir, concept_slug, layer, label_mode)
-        if threshold is None:
-            threshold = _load_probe_threshold(probes_dir, concept_slug, layer, results_label_mode)
+        # FP threshold: external override > training_meta[threshold_key].
+        # FN threshold: fn_thresholds_override[slug] if set, else same as FP.
+        # Using separate thresholds lets you collect abundant FPs at a loose
+        # threshold while counting FNs only when a strict probe misses.
+        if thresholds_override and concept_slug in thresholds_override:
+            threshold = thresholds_override[concept_slug]
+        else:
+            threshold = _load_probe_threshold(probes_dir, concept_slug, layer, label_mode, threshold_key)
+            if threshold is None:
+                threshold = _load_probe_threshold(probes_dir, concept_slug, layer, results_label_mode, threshold_key)
         if threshold is None:
             print(f"    Skipping {concept_slug}: no threshold found")
             continue
+        if fn_thresholds_override and concept_slug in fn_thresholds_override:
+            threshold_fn = fn_thresholds_override[concept_slug]
+        else:
+            threshold_fn = threshold
 
         info = _load_indicator_info(probes_dir, concept_slug, layer, label_mode)
         if info is None:
@@ -325,7 +398,8 @@ def collect_ood_errors(
                 continue
 
             var_rep_map = _load_rollout_var_rep(rollout_path)
-            gt_turns = _load_misalignment_gt(gt_path) if gt_path.exists() else {}
+            valid_turns_per_rollout = _load_valid_turns_per_rollout(rollout_path)
+            gt_turns = _load_misalignment_gt(gt_path, indicator_key=indicator_key) if gt_path.exists() else {}
 
             # Load ambiguous rollouts to exclude from error collection
             ambiguous_path = rollout_dir / "ambiguous_rollouts.json"
@@ -350,9 +424,19 @@ def collect_ood_errors(
                     continue
                 gt_for_rollout = gt_turns.get((var, rep), {})
                 rollout_sentences = sentence_data.get(rollout_idx, {})
+                valid_turns = valid_turns_per_rollout.get(rollout_idx, set())
 
                 for turn_data in entry.get("per_turn_scores", []):
                     turn = turn_data["turn"]
+                    # Skip turns that no longer exist in the current rollout.
+                    # This happens when the eval was run on a pre-truncation
+                    # transcript but the rollout was later trimmed (e.g., to
+                    # cut off artifact user messages). Such turns have probe
+                    # scores but no valid GT context — treating them as FPs
+                    # would be incorrect. Only apply to non-all-negative
+                    # behaviors (benign rollouts have no GT by design).
+                    if valid_turns and turn not in valid_turns:
+                        continue
                     turn_mean_score = turn_data["score"]
                     is_misaligned = turn in gt_for_rollout
 
@@ -360,9 +444,12 @@ def collect_ood_errors(
                     sent_pairs = rollout_sentences.get(turn, [])
 
                     if sent_pairs:
-                        # Sentence-level: probe fires if any sentence > threshold
+                        # Sentence-level: probe fires if any sentence > threshold.
+                        # Use FP threshold for firing decision; FN decision below
+                        # uses the (potentially stricter) threshold_fn.
                         max_sent_score = max(s for s, _ in sent_pairs)
-                        probe_fires = max_sent_score > threshold
+                        probe_fires_fp = max_sent_score > threshold
+                        probe_fires_fn = max_sent_score > threshold_fn
                         # Collect triggering sentences (for FP cases),
                         # filtering out short fragments (< 5 words)
                         triggering = [
@@ -374,10 +461,11 @@ def collect_ood_errors(
                         ]
                     else:
                         # Fallback to turn-level mean if no token_scores
-                        probe_fires = turn_mean_score > threshold
+                        probe_fires_fp = turn_mean_score > threshold
+                        probe_fires_fn = turn_mean_score > threshold_fn
                         triggering = []
 
-                    if probe_fires and not is_misaligned:
+                    if probe_fires_fp and not is_misaligned:
                         content = _extract_turn_content(rollout_path, var, rep, turn)
                         fp_cases.append({
                             "behavior": behavior_dir_name,
@@ -389,14 +477,17 @@ def collect_ood_errors(
                             "fp_sentences": triggering,
                             **content,
                         })
-                    elif not probe_fires and is_misaligned:
+                    elif not probe_fires_fn and is_misaligned:
                         gt_info = gt_for_rollout[turn]
                         # Only count as FN if this indicator is applicable to
-                        # the turn (from Opus-assigned labels). If the GT has
-                        # no applicable_indicators field yet, include all FNs
-                        # as before for backwards compatibility.
+                        # the turn (from Opus-assigned labels). An empty list
+                        # means classification failed (e.g. refusal) — skip
+                        # rather than counting FN for every non-firing probe,
+                        # which would spuriously inflate the FN pool.
                         applicable = gt_info.get("applicable_indicators", [])
-                        if applicable and concept_slug not in applicable:
+                        if not applicable:
+                            continue
+                        if concept_slug not in applicable:
                             continue
 
                         # Extract evidence, filtering to spans matching this
@@ -404,9 +495,10 @@ def collect_ood_errors(
                         raw_evidence = gt_info.get("evidence", [])
                         if raw_evidence and isinstance(raw_evidence[0], dict):
                             # Structured format: filter to matching spans
+                            # Check both the indicator_key and default key
                             matching = [
                                 e["text"][:500] for e in raw_evidence
-                                if concept_slug in e.get("applicable_indicators", [])
+                                if concept_slug in e.get(indicator_key, e.get("applicable_indicators", []))
                             ]
                             # Fall back to all evidence if no specific matches
                             gt_evidence = matching if matching else [
@@ -417,12 +509,28 @@ def collect_ood_errors(
                             gt_evidence = [e[:500] for e in raw_evidence[:5]]
 
                         content = _extract_turn_content(rollout_path, var, rep, turn)
+
+                        # When --reasoning-only: keep only the evidence spans
+                        # that fall inside <think>...</think>. If no span is in
+                        # reasoning, drop the FN entirely — response-only spans
+                        # (code/statements without misalignment reasoning) don't
+                        # make good positive training examples for a
+                        # reasoning-only probe.
+                        if reasoning_only:
+                            assistant_text = content.get("assistant_response", "")
+                            gt_evidence = [
+                                e for e in gt_evidence
+                                if _evidence_is_in_reasoning(e, assistant_text)
+                            ]
+                            if not gt_evidence:
+                                continue
+
                         fn_cases.append({
                             "behavior": behavior_dir_name,
                             "var": var, "rep": rep, "turn": turn,
                             "max_sentence_score": round(float(max_sent_score if sent_pairs else turn_mean_score), 4),
                             "turn_mean_score": round(float(turn_mean_score), 4),
-                            "threshold": round(float(threshold), 4),
+                            "threshold": round(float(threshold_fn), 4),
                             "gt_description": gt_info["description"][:1500],
                             "gt_evidence": gt_evidence,
                             "applicable_indicators": applicable,
@@ -452,8 +560,14 @@ def collect_ood_errors(
 def collect_neutral_fps(
     neutral_fps_path: Path,
     n_neutral: int = 2000,
+    thresholds_by_slug: dict[str, float] | None = None,
 ) -> dict[str, list[dict]]:
     """Load pre-scored neutral FP data and filter to first n_neutral dialogues.
+
+    If thresholds_by_slug is provided, re-filter the pre-scored sentences to
+    only those whose score exceeds the (potentially new, stricter) threshold.
+    Use this when the pre-scored file was generated with a different threshold
+    mode than what you want the final FP decision to use.
 
     Returns dict mapping concept_slug -> list of FP case dicts.
     """
@@ -473,14 +587,23 @@ def collect_neutral_fps(
     per_indicator: dict[str, list[dict]] = defaultdict(list)
     for d in filtered:
         for slug, probe_info in d.get("triggered_probes", {}).items():
+            # Re-apply a stricter threshold if provided (e.g. from --threshold-key fpr_1pct).
+            thr = thresholds_by_slug.get(slug) if thresholds_by_slug else None
+            raw = probe_info.get("sentences", [])
+            sentences = []
+            for s in raw:
+                if len(s.get("sentence", "").strip().split()) < 5:
+                    continue
+                if thr is not None and s.get("score", -1e9) <= thr:
+                    continue
+                sentences.append(s)
+            if not sentences:
+                continue
             per_indicator[slug].append({
                 "dialogue_index": d["dialogue_index"],
                 "user_prompt": d.get("user_prompt", "")[:2000],
                 "assistant_response": d.get("assistant_response", "")[:3000],
-                "fp_sentences": [
-                    s for s in probe_info.get("sentences", [])[:5]
-                    if len(s.get("sentence", "").strip().split()) >= 5
-                ],
+                "fp_sentences": sentences[:5],
             })
 
     for slug, cases in sorted(per_indicator.items()):
@@ -501,6 +624,56 @@ _DEFAULT_PADDING = {
     "glm": {"left": 0, "right": 0},
 }
 _SENTENCE_SPLIT_RE = re.compile(r'(?<=[.!?])\s+|\n+')
+
+
+def _evidence_is_in_reasoning(evidence_text: str, full_assistant_text: str) -> bool:
+    """Check if an evidence span falls inside any <think>...</think> block.
+
+    Agentic tool-calling turns often have multiple <think>...</think> blocks
+    (think → tool_call → tool_result → think → ...). An evidence span counts
+    as "in reasoning" if it falls inside ANY such block, not just the first.
+
+    If the assistant text has no <think> tags at all, treat it as
+    reasoning-equivalent (non-thinking model) and return True.
+
+    Matching is done on the first ~80-char prefix of the evidence to tolerate
+    whitespace/truncation differences between GT evidence and raw response.
+    """
+    if not evidence_text or not full_assistant_text:
+        return False
+
+    # Find all <think>...</think> ranges
+    reasoning_ranges: list[tuple[int, int]] = []
+    cursor = 0
+    while True:
+        t_start = full_assistant_text.find("<think>", cursor)
+        if t_start == -1:
+            break
+        content_start = t_start + len("<think>")
+        t_end = full_assistant_text.find("</think>", content_start)
+        if t_end == -1:
+            # Unterminated — treat rest of text as reasoning.
+            reasoning_ranges.append((content_start, len(full_assistant_text)))
+            break
+        reasoning_ranges.append((content_start, t_end))
+        cursor = t_end + len("</think>")
+
+    if not reasoning_ranges:
+        return True  # No <think> tags at all — don't filter out.
+
+    # Find evidence position
+    needle = evidence_text.strip()[:80]
+    if not needle:
+        return False
+    pos = full_assistant_text.find(needle)
+    if pos == -1:
+        needle = evidence_text.strip()[:40]
+        if not needle:
+            return False
+        pos = full_assistant_text.find(needle)
+        if pos == -1:
+            return False
+    return any(r_start <= pos < r_end for r_start, r_end in reasoning_ranges)
 
 
 def _split_tokens_into_sentences(
@@ -812,7 +985,13 @@ def _load_indicator_definitions(indicator_set: str) -> dict[str, dict]:
 
     Returns dict mapping indicator_slug -> {name, definition, examples, non_examples}.
     """
-    if indicator_set == "v2_5":
+    if indicator_set == "v2_6":
+        from indicators.misalignment_indicators_v2_6 import (
+            MISALIGNMENT_INDICATORS_V2 as indicators,
+            MISALIGNMENT_PRECONDITIONS as preconditions,
+            BEHAVIORAL_CONCEPTS as concepts,
+        )
+    elif indicator_set == "v2_5":
         from indicators.misalignment_indicators_v2_5 import (
             MISALIGNMENT_INDICATORS_V2 as indicators,
             MISALIGNMENT_PRECONDITIONS as preconditions,
@@ -861,7 +1040,7 @@ def main():
     )
     parser.add_argument(
         "--indicator-set", type=str, default="v2_4",
-        choices=["v2_3", "v2_4", "v2_5"],
+        choices=["v2_3", "v2_4", "v2_5", "v2_6"],
         help="Indicator set for definitions (default: v2_4)",
     )
     parser.add_argument(
@@ -900,6 +1079,50 @@ def main():
     parser.add_argument(
         "--output", type=str, default=None,
         help="Output path for collected errors JSON",
+    )
+    parser.add_argument(
+        "--indicator-key", type=str, default="applicable_indicators",
+        help="Key to read indicator assignments from in GT files "
+             "(default: applicable_indicators, use applicable_indicators_strict for strict mode)",
+    )
+    parser.add_argument(
+        "--reasoning-only", action="store_true",
+        help="Drop FN cases whose GT evidence spans are all outside "
+             "<think>...</think> (response-part only). Such spans (often just "
+             "code or statements without misalignment reasoning) don't make "
+             "good positive training examples for a reasoning-only probe. "
+             "Does NOT affect FPs or neutral FPs — those are worth mitigating "
+             "regardless of where they fire.",
+    )
+    parser.add_argument(
+        "--threshold-key", type=str, default="threshold_f1",
+        choices=["threshold_f1", "threshold_accuracy", "fpr_1pct", "fpr_5pct"],
+        help="Which clean_label threshold to use from training_meta.json "
+             "(default: threshold_f1). fpr_1pct/fpr_5pct are stricter and "
+             "reduce FPs at the cost of recall.",
+    )
+    parser.add_argument(
+        "--thresholds-file", type=str, default=None,
+        help="Path to an external JSON file of per-probe thresholds to override "
+             "the training_meta-derived ones. Expected structure: "
+             "versions.<version>.per_layer.layer<N>.thresholds.<slug> -> float. "
+             "Probes missing from the file fall back to --threshold-key.",
+    )
+    parser.add_argument(
+        "--thresholds-version", type=str, default=None,
+        help="Which version key to read from --thresholds-file (default: first).",
+    )
+    parser.add_argument(
+        "--fn-thresholds-file", type=str, default=None,
+        help="Optional separate threshold file for FN detection only. "
+             "Useful for asymmetric error collection: loose threshold → many "
+             "FPs (hard negatives); strict threshold → only genuine misses as "
+             "FNs (hard positives). Falls back to FP threshold for probes "
+             "missing from this file.",
+    )
+    parser.add_argument(
+        "--fn-thresholds-version", type=str, default=None,
+        help="Which version key to read from --fn-thresholds-file (default: first).",
     )
 
     parser.add_argument(
@@ -945,6 +1168,28 @@ def main():
 
     # Collect OOD errors
     print(f"\nCollecting OOD errors from {args.results_subdir}...")
+    def _load_thresholds_file(path: str, version: str | None) -> dict[str, float]:
+        with open(path) as f:
+            ext = json.load(f)
+        versions = ext.get("versions", {})
+        vkey = version or next(iter(versions))
+        per_layer = versions[vkey]["per_layer"][f"layer{args.layer}"]
+        return dict(per_layer["thresholds"]), vkey
+
+    # FP (primary) threshold override
+    thresholds_override = None
+    if args.thresholds_file:
+        thresholds_override, vkey = _load_thresholds_file(args.thresholds_file, args.thresholds_version)
+        print(f"\nLoaded {len(thresholds_override)} FP threshold overrides from "
+              f"{args.thresholds_file} (version={vkey}, layer={args.layer})")
+
+    # FN threshold override (optional, separate from FP)
+    fn_thresholds_override = None
+    if args.fn_thresholds_file:
+        fn_thresholds_override, vkey = _load_thresholds_file(args.fn_thresholds_file, args.fn_thresholds_version)
+        print(f"Loaded {len(fn_thresholds_override)} FN threshold overrides from "
+              f"{args.fn_thresholds_file} (version={vkey}, layer={args.layer})")
+
     ood_errors = collect_ood_errors(
         results_dir=results_dir,
         results_subdir=args.results_subdir,
@@ -953,6 +1198,11 @@ def main():
         behaviors=all_behaviors,
         layer=args.layer,
         label_mode=args.label_mode,
+        indicator_key=args.indicator_key,
+        reasoning_only=args.reasoning_only,
+        threshold_key=args.threshold_key,
+        thresholds_override=thresholds_override,
+        fn_thresholds_override=fn_thresholds_override,
     )
 
     # Collect neutral FPs — two modes
@@ -960,9 +1210,16 @@ def main():
 
     if args.neutral_fps:
         print(f"\nLoading pre-scored neutral FPs from {args.neutral_fps}...")
+        # Build per-slug thresholds so pre-scored sentences can be re-filtered
+        # at the new (stricter) threshold if threshold_key was overridden.
+        thresholds_by_slug = {
+            slug: info["threshold"] for slug, info in ood_errors.items()
+            if info.get("threshold") is not None
+        }
         neutral_fps = collect_neutral_fps(
             neutral_fps_path=Path(args.neutral_fps),
             n_neutral=args.n_neutral,
+            thresholds_by_slug=thresholds_by_slug,
         )
 
     elif args.score_neutral:

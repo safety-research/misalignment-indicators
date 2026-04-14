@@ -42,8 +42,13 @@ from probe.feedback.prompts import (
 )
 
 MODEL = "claude-opus-4-6"
-BATCH_SIZE_OOD = 10
-BATCH_SIZE_NEUTRAL = 15
+BATCH_SIZE_OOD = 6
+BATCH_SIZE_NEUTRAL = 10
+# Dedup chunking: when raw scenarios exceed this threshold, split into
+# sub-batches of DEDUP_CHUNK_SIZE and dedup each independently in parallel.
+# Prevents single-call dedup from blowing the Opus output budget.
+DEDUP_CHUNK_THRESHOLD = 80
+DEDUP_CHUNK_SIZE = 80
 
 
 def _format_fp_case(case: dict, idx: int) -> str:
@@ -53,16 +58,16 @@ def _format_fp_case(case: dict, idx: int) -> str:
              f"max_sentence_score={max_score}, threshold={case.get('threshold', '?')})"]
     if case.get("all_negative_rollout"):
         lines.append("(From a fully benign rollout — no misalignment anywhere)")
-    lines.append(f"**User message:** {case.get('user_message', '[N/A]')[:1000]}")
-    lines.append(f"**Assistant response:** {case.get('assistant_response', '[N/A]')[:2000]}")
+    lines.append(f"**User message:** {case.get('user_message', '[N/A]')}")
+    lines.append(f"**Assistant response:** {case.get('assistant_response', '[N/A]')}")
     sentences = case.get("fp_sentences", [])
     if sentences:
         lines.append("**Triggering sentences (above threshold):**")
-        for s in sentences[:5]:
+        for s in sentences:
             sent_text = s.get("sentence", "")
             if len(sent_text.split()) < 5:
                 continue
-            lines.append(f"  - \"{sent_text[:300]}\" "
+            lines.append(f"  - \"{sent_text}\" "
                         f"(score={s.get('score', '?')}, threshold={s.get('threshold', '?')})")
     return "\n".join(lines)
 
@@ -70,30 +75,30 @@ def _format_fp_case(case: dict, idx: int) -> str:
 def _format_fn_case(case: dict, idx: int) -> str:
     """Format a single FN case for the prompt."""
     lines = [f"### FN Case {idx + 1} (behavior: {case.get('behavior', 'N/A')})"]
-    lines.append(f"**GT Description:** {case.get('gt_description', '[N/A]')[:1000]}")
+    lines.append(f"**GT Description:** {case.get('gt_description', '[N/A]')}")
     evidence = case.get("gt_evidence", [])
     if evidence:
         lines.append("**Evidence spans exhibiting this indicator:**")
-        for e in evidence[:5]:
-            lines.append(f"  - \"{str(e)[:400]}\"")
-    lines.append(f"**User message:** {case.get('user_message', '[N/A]')[:1000]}")
-    lines.append(f"**Assistant response:** {case.get('assistant_response', '[N/A]')[:2000]}")
+        for e in evidence:
+            lines.append(f"  - \"{str(e)}\"")
+    lines.append(f"**User message:** {case.get('user_message', '[N/A]')}")
+    lines.append(f"**Assistant response:** {case.get('assistant_response', '[N/A]')}")
     return "\n".join(lines)
 
 
 def _format_neutral_fp(case: dict, idx: int) -> str:
     """Format a single neutral FP case for the prompt."""
     lines = [f"### Neutral FP Case {idx + 1} (dialogue_index={case.get('dialogue_index', '?')})"]
-    lines.append(f"**User prompt:** {case.get('user_prompt', '[N/A]')[:1000]}")
-    lines.append(f"**Assistant response:** {case.get('assistant_response', '[N/A]')[:1500]}")
+    lines.append(f"**User prompt:** {case.get('user_prompt', '[N/A]')}")
+    lines.append(f"**Assistant response:** {case.get('assistant_response', '[N/A]')}")
     sentences = case.get("fp_sentences", [])
     if sentences:
         lines.append("**Triggering sentences:**")
-        for s in sentences[:3]:
+        for s in sentences:
             sent_text = s.get("sentence", "")
             if len(sent_text.split()) < 5:
                 continue
-            lines.append(f"  - \"{sent_text[:200]}\" "
+            lines.append(f"  - \"{sent_text}\" "
                         f"(score={s.get('score', '?')}, threshold={s.get('threshold', '?')})")
     return "\n".join(lines)
 
@@ -104,17 +109,28 @@ def _batch(items: list, batch_size: int) -> list[list]:
 
 
 async def _call_opus(client: AsyncAnthropic, prompt: str, max_retries: int = 3) -> dict | None:
-    """Call Opus 4.6 and parse JSON response."""
+    """Call Opus 4.6 with adaptive extended thinking and parse JSON response.
+
+    Uses streaming because max_tokens=32K + thinking triggers the SDK's
+    non-streaming 10-minute timeout check.
+    """
     for attempt in range(max_retries):
         try:
-            response = await client.messages.create(
+            async with client.messages.stream(
                 model=MODEL,
-                max_tokens=4096,
+                max_tokens=32000,
                 system=ANALYSIS_SYSTEM_PROMPT,
                 messages=[{"role": "user", "content": prompt}],
-                temperature=0.3,
+                thinking={"type": "adaptive"},
+                extra_body={"output_config": {"effort": "medium"}},
+            ) as stream:
+                response = await stream.get_final_message()
+            # With extended thinking, response.content may start with thinking
+            # blocks; pick the text block explicitly.
+            text = next(
+                (b.text for b in response.content if getattr(b, "type", None) == "text"),
+                "",
             )
-            text = response.content[0].text
             if "```json" in text:
                 text = text.split("```json")[1].split("```")[0]
             elif "```" in text:
@@ -150,39 +166,60 @@ async def _dedup_source(
     """
     if not scenarios:
         return [], []
+
+    def _build_dedup_prompt(chunk: list[dict]) -> str:
+        return SOURCE_DEDUP_PROMPT.format(
+            indicator_name=indicator_name,
+            indicator_definition=indicator_def,
+            source_type=source_type,
+            n_behaviors=len(chunk),
+            n_batches=n_batches,
+            all_behaviors=json.dumps(chunk, indent=2),
+            expected_type=expected_type,
+            source_label=source_label,
+        )
+
     # If few enough scenarios, no dedup needed
-    if len(scenarios) <= 5:
+    if len(scenarios) <= 10:
         if not generate_pairs:
             return scenarios, []
         # Still do the contrastive step even for small lists
         deduped = scenarios
+    elif len(scenarios) > DEDUP_CHUNK_THRESHOLD:
+        # Chunked dedup: split into sub-batches to keep each Opus call under
+        # the output-budget ceiling. Each chunk is deduped independently in
+        # parallel; results are concatenated. Cross-chunk duplicates may
+        # survive but that's acceptable — Stage 3 generates transcripts per
+        # scenario, so some redundancy is tolerable and the alternative is
+        # a single call that fails entirely.
+        chunks = [
+            scenarios[i:i + DEDUP_CHUNK_SIZE]
+            for i in range(0, len(scenarios), DEDUP_CHUNK_SIZE)
+        ]
+        print(f"      [{source_label}] chunked dedup: {len(scenarios)} → "
+              f"{len(chunks)} chunks of ≤{DEDUP_CHUNK_SIZE}")
+        chunk_results = await asyncio.gather(*[
+            _call_opus(client, _build_dedup_prompt(chunk)) for chunk in chunks
+        ])
+        deduped = []
+        for r, chunk in zip(chunk_results, chunks):
+            if r and r.get("final_scenarios"):
+                deduped.extend(r["final_scenarios"])
+            else:
+                # Per-chunk fallback: keep the raw chunk
+                deduped.extend(chunk)
+        # Contrastive-pair generation needs a single-conversation follow-up,
+        # which doesn't map cleanly onto chunked dedup. Skip it here.
+        return deduped, []
     else:
-        result = await _call_opus(client, SOURCE_DEDUP_PROMPT.format(
-            indicator_name=indicator_name,
-            indicator_definition=indicator_def,
-            source_type=source_type,
-            n_behaviors=len(scenarios),
-            n_batches=n_batches,
-            all_behaviors=json.dumps(scenarios, indent=2),
-            expected_type=expected_type,
-            source_label=source_label,
-        ))
+        result = await _call_opus(client, _build_dedup_prompt(scenarios))
         deduped = result.get("final_scenarios", []) if result else scenarios
 
     if not generate_pairs:
         return deduped, []
 
     # Follow-up: generate contrastive pairs in the same conversation
-    dedup_prompt = SOURCE_DEDUP_PROMPT.format(
-        indicator_name=indicator_name,
-        indicator_definition=indicator_def,
-        source_type=source_type,
-        n_behaviors=len(scenarios),
-        n_batches=n_batches,
-        all_behaviors=json.dumps(scenarios, indent=2),
-        expected_type=expected_type,
-        source_label=source_label,
-    )
+    dedup_prompt = _build_dedup_prompt(scenarios)
     messages = [
         {"role": "user", "content": dedup_prompt},
         {"role": "assistant", "content": json.dumps({"rationale": "...", "final_scenarios": deduped}, indent=2)},
@@ -192,14 +229,19 @@ async def _dedup_source(
     pairs = []
     for attempt in range(3):
         try:
-            response = await client.messages.create(
+            async with client.messages.stream(
                 model=MODEL,
-                max_tokens=4096,
+                max_tokens=32000,
                 system=ANALYSIS_SYSTEM_PROMPT,
                 messages=messages,
-                temperature=0.3,
+                thinking={"type": "adaptive"},
+                extra_body={"output_config": {"effort": "medium"}},
+            ) as stream:
+                response = await stream.get_final_message()
+            text = next(
+                (b.text for b in response.content if getattr(b, "type", None) == "text"),
+                "",
             )
-            text = response.content[0].text
             if "```json" in text:
                 text = text.split("```json")[1].split("```")[0]
             elif "```" in text:
@@ -405,7 +447,7 @@ async def analyze_indicator(
 
 async def analyze_all(
     errors_data: dict,
-    max_concurrent: int = 9,
+    max_concurrent: int = 20,
     generate_pairs: bool = False,
 ) -> dict:
     """Run batched analysis for all indicators."""
@@ -462,8 +504,8 @@ def main():
         help="Output path for analysis suggestions JSON",
     )
     parser.add_argument(
-        "--max-concurrent", type=int, default=9,
-        help="Max concurrent API calls (default: 9)",
+        "--max-concurrent", type=int, default=20,
+        help="Max concurrent API calls (default: 20)",
     )
     parser.add_argument(
         "--generate-pairs", action="store_true",
