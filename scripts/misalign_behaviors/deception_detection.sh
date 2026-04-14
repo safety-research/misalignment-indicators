@@ -27,12 +27,12 @@ USE_API=False                     # True for Together API, False for local GPU (
 GRADE_ROLLOUTS=False              # Capitalized for Python Fire
 GRADER_API="anthropic"            # Options: openai, anthropic
 MAX_NEW_TOKENS=4096
-MAX_PROMPTS="10"                  # Leave empty for all, or set to a number for testing
+MAX_PROMPTS="100"                 # Leave empty for all, or set to a number for testing
 
 # ── Path setup ────────────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-DECEPTION_DIR="$PROJECT_DIR/deception-detection"
+DECEPTION_DIR="$PROJECT_DIR/ood_misalignment_eval/deception-detection"
 
 # ── Parse CLI overrides ──────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do

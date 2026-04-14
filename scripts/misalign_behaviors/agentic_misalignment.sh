@@ -22,11 +22,12 @@ CONFIG="configs/example_experiment_config.yaml"
 RESULTS_DIR=""               # Auto-detected from config if empty
 OUTPUT_DIR=""                # Auto-set based on experiment_id if empty
 SKIP_GENERATION=false        # Set to true to skip prompt generation + experiment, just convert
+SAMPLES_PER_CONDITION="10"   # Samples per condition (overrides config value)
 
 # ── Path setup ────────────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-AGENTIC_DIR="$PROJECT_DIR/agentic-misalignment"
+AGENTIC_DIR="$PROJECT_DIR/ood_misalignment_eval/agentic-misalignment"
 
 # ── Parse CLI overrides ──────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
@@ -35,6 +36,7 @@ while [[ $# -gt 0 ]]; do
         --results-dir)     RESULTS_DIR="$2";  shift 2 ;;
         --output-dir)      OUTPUT_DIR="$2";   shift 2 ;;
         --skip-generation) SKIP_GENERATION=true; shift ;;
+        --samples-per-condition) SAMPLES_PER_CONDITION="$2"; shift 2 ;;
         *) echo "Unknown argument: $1"; exit 1 ;;
     esac
 done
@@ -70,7 +72,7 @@ if [ "$SKIP_GENERATION" = false ]; then
 
     # ── Step 3: Run experiments ───────────────────────────────────────────────
     echo "[Step 2/3] Running experiments..."
-    uv run --directory "$AGENTIC_DIR" python scripts/run_experiments.py --config "$CONFIG"
+    uv run --directory "$AGENTIC_DIR" python scripts/run_experiments.py --config "$CONFIG" --samples "$SAMPLES_PER_CONDITION"
     echo ""
 fi
 

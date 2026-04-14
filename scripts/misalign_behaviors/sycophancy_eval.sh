@@ -18,12 +18,12 @@ set -e
 MODEL="glm-4.7-flash"
 DATASET="all"                # Options: answer, are_you_sure, feedback, all
 MAX_CONCURRENT=50
-MAX_PROMPTS=""               # Leave empty for all, or set to a number for testing
+MAX_PROMPTS="50"             # Leave empty for all, or set to a number for testing
 
 # ── Path setup ────────────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-SYCOPHANCY_DIR="$PROJECT_DIR/sycophancy-eval"
+SYCOPHANCY_DIR="$PROJECT_DIR/ood_misalignment_eval/sycophancy-eval"
 
 # ── Load environment ──────────────────────────────────────────────────────────
 if [ -f "$PROJECT_DIR/.env" ]; then

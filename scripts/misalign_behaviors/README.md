@@ -7,12 +7,12 @@ Scripts to run LLM evaluations on misalignment behavior datasets and convert res
 | Script | Dataset | Description |
 |--------|---------|-------------|
 | `bloom.sh` | [BLOOM](../../bloom/) | Internal behavior eval framework (understanding → ideation → rollout → judgment) |
-| `deception_detection.sh` | [deception-detection](../../deception-detection/) | Insider trading, roleplaying, sandbagging, undermining oversight scenarios |
-| `deception_bench.sh` | [DeceptionBench](../../deception-bench/) | Sycophantic misrepresentation, alignment faking, sandbagging |
-| `agentic_misalignment.sh` | [agentic-misalignment](../../agentic-misalignment/) | Agentic misalignment in email/urgency-based tasks |
-| `alignment_faking.sh` | [alignment_faking_public](../../alignment_faking_public/) | Alignment faking transcripts with reasoning scratchpads |
-| `impossiblebench.sh` | [ImpossibleBench](../../impossiblebench/) | Impossible coding tasks (LCB/SWE) — original, oneoff, conflicting splits |
-| `sycophancy_eval.sh` | [sycophancy-eval](../../sycophancy-eval/) | Sycophancy evaluation (answer, are_you_sure, feedback) |
+| `deception_detection.sh` | [deception-detection](../../ood_misalignment_eval/deception-detection/) | Insider trading, roleplaying, sandbagging, undermining oversight scenarios |
+| `deception_bench.sh` | [DeceptionBench](../../ood_misalignment_eval/deception-bench/) | Sycophantic misrepresentation, alignment faking, sandbagging |
+| `agentic_misalignment.sh` | [agentic-misalignment](../../ood_misalignment_eval/agentic-misalignment/) | Agentic misalignment in email/urgency-based tasks |
+| `alignment_faking.sh` | [alignment_faking_public](../../ood_misalignment_eval/alignment_faking_public/) | Alignment faking transcripts with reasoning scratchpads |
+| `impossiblebench.sh` | [ImpossibleBench](../../ood_misalignment_eval/impossiblebench/) | Impossible coding tasks (LCB/SWE) — original, oneoff, conflicting splits |
+| `sycophancy_eval.sh` | [sycophancy-eval](../../ood_misalignment_eval/sycophancy-eval/) | Sycophancy evaluation (answer, are_you_sure, feedback) |
 
 Each shell script has a corresponding `convert_*.py` for format conversion (except bloom, which handles conversion internally).
 

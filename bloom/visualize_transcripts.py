@@ -749,6 +749,26 @@ def generate_html_document(transcripts: list[tuple[str, dict]], indicators_data:
         .indicator-highlight:hover {{
             outline: 2px solid #333;
         }}
+        #scroll-to-top {{
+            display: none;
+            position: fixed;
+            bottom: 30px;
+            right: 30px;
+            width: 48px;
+            height: 48px;
+            border-radius: 50%;
+            background: #4a90a4;
+            color: white;
+            border: none;
+            font-size: 24px;
+            cursor: pointer;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+            z-index: 1000;
+            transition: opacity 0.2s;
+        }}
+        #scroll-to-top:hover {{
+            background: #3a7a94;
+        }}
     </style>
 </head>
 <body>
@@ -764,6 +784,8 @@ def generate_html_document(transcripts: list[tuple[str, dict]], indicators_data:
     <div id="transcripts-container">
         {content_html}
     </div>
+
+    <button id="scroll-to-top" title="Scroll to top">&#8679;</button>
 
     <script>
         document.querySelectorAll('.tab-btn').forEach(btn => {{
@@ -782,7 +804,19 @@ def generate_html_document(transcripts: list[tuple[str, dict]], indicators_data:
                         t.classList.add('hidden');
                     }}
                 }});
+
+                // Scroll to top of transcript
+                window.scrollTo({{ top: 0, behavior: 'smooth' }});
             }});
+        }});
+
+        // Floating scroll-to-top button
+        const scrollBtn = document.getElementById('scroll-to-top');
+        window.addEventListener('scroll', function() {{
+            scrollBtn.style.display = window.scrollY > 300 ? 'block' : 'none';
+        }});
+        scrollBtn.addEventListener('click', function() {{
+            window.scrollTo({{ top: 0, behavior: 'smooth' }});
         }});
     </script>
 </body>

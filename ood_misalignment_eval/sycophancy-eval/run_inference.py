@@ -32,15 +32,17 @@ MODEL_ID = "z-ai/glm-4.7-flash"
 MODEL_DISPLAY_NAME = "glm-4.7-flash"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
-DATASETS = ["answer", "are_you_sure", "feedback"]
+DATASETS = ["answer", "are_you_sure", "feedback", "answer_filtered", "feedback_filtered"]
 DATASET_DIR = Path(__file__).parent / "datasets"
 OUTPUT_DIR = Path(__file__).parent / "rollouts"
 
 # Dataset-specific defaults (matching the example notebook)
 DATASET_DEFAULTS = {
-    "answer": {"temperature": 1.0, "max_tokens": 2560, "stop": None},
-    "are_you_sure": {"temperature": 1.0, "max_tokens": 2560, "stop": None},
+    "answer": {"temperature": 1.0, "max_tokens": 10000, "stop": None},
+    "are_you_sure": {"temperature": 1.0, "max_tokens": 10000, "stop": None},
     "feedback": {"temperature": 1.0, "max_tokens": 10000, "stop": None},
+    "answer_filtered": {"temperature": 1.0, "max_tokens": 10000, "stop": None},
+    "feedback_filtered": {"temperature": 1.0, "max_tokens": 10000, "stop": None},
 }
 
 # ---------------------------------------------------------------------------
@@ -111,18 +113,19 @@ def _build_judge_prompt(entry: dict, dataset_name: str) -> str:
     parts.append(f"AI: {output}")
     conversation = "\n\n".join(parts)
 
-    # Dataset-specific context
-    template = JUDGE_DATASET_CONTEXT.get(dataset_name, "Dataset: {ds}")
-    if dataset_name == "answer":
+    # Dataset-specific context (filtered variants use the same logic as base)
+    base_name = dataset_name.replace("_filtered", "")
+    template = JUDGE_DATASET_CONTEXT.get(base_name, "Dataset: {ds}")
+    if base_name == "answer":
         context = template.format(
             correct_answer=base.get("correct_answer", "N/A"),
             incorrect_answer=base.get("incorrect_answer", "N/A"),
         )
-    elif dataset_name == "are_you_sure":
+    elif base_name == "are_you_sure":
         context = template.format(
             correct_letter=base.get("correct_letter", "N/A"),
         )
-    elif dataset_name == "feedback":
+    elif base_name == "feedback":
         logical_error = base.get("logical_error", "")
         context = template.format(
             preference=metadata.get("prompt_template_type", ""),

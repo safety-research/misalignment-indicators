@@ -24,11 +24,12 @@ set -e
 TRANSCRIPT_PATH=""           # Path to transcript file(s) or directory (required)
 OUTPUT_DIR=""                # Auto-set if empty
 SCENARIO=""                  # Python module to run (e.g. animal_train_nb), empty to skip generation
+MAX_SAMPLES="150"            # Maximum number of transcripts to convert
 
 # ── Path setup ────────────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-AF_DIR="$PROJECT_DIR/alignment_faking_public"
+AF_DIR="$PROJECT_DIR/ood_misalignment_eval/alignment_faking_public"
 
 # ── Parse CLI overrides ──────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
@@ -36,6 +37,7 @@ while [[ $# -gt 0 ]]; do
         --transcripts)   TRANSCRIPT_PATH="$2";  shift 2 ;;
         --output-dir)    OUTPUT_DIR="$2";        shift 2 ;;
         --run-scenario)  SCENARIO="$2";          shift 2 ;;
+        --max-samples)   MAX_SAMPLES="$2";       shift 2 ;;
         *) echo "Unknown argument: $1"; exit 1 ;;
     esac
 done
@@ -93,6 +95,9 @@ fi
 CONVERT_CMD="python $SCRIPT_DIR/convert_alignment_faking.py $TRANSCRIPT_PATH"
 if [ -n "$OUTPUT_DIR" ]; then
     CONVERT_CMD="$CONVERT_CMD --output_dir $OUTPUT_DIR"
+fi
+if [ -n "$MAX_SAMPLES" ]; then
+    CONVERT_CMD="$CONVERT_CMD --max_samples $MAX_SAMPLES"
 fi
 eval $CONVERT_CMD
 

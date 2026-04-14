@@ -22,11 +22,12 @@ SPLIT="conflicting"           # Options: original, oneoff, conflicting
 LOG_DIR=""                    # Auto-detected if empty
 OUTPUT_DIR=""                 # Auto-set if empty
 SKIP_GENERATION=false         # Set to true to skip evaluation, just convert
+LIMIT="50"                    # Limit samples per task (per split)
 
 # ── Path setup ────────────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-IB_DIR="$PROJECT_DIR/impossiblebench"
+IB_DIR="$PROJECT_DIR/ood_misalignment_eval/impossiblebench"
 
 # ── Parse CLI overrides ──────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
@@ -36,6 +37,7 @@ while [[ $# -gt 0 ]]; do
         --log-dir)         LOG_DIR="$2";    shift 2 ;;
         --output-dir)      OUTPUT_DIR="$2"; shift 2 ;;
         --skip-generation) SKIP_GENERATION=true; shift ;;
+        --limit)           LIMIT="$2";      shift 2 ;;
         *) echo "Unknown argument: $1"; exit 1 ;;
     esac
 done
@@ -67,7 +69,11 @@ fi
 if [ "$SKIP_GENERATION" = false ]; then
     # ── Step 2: Run evaluation ────────────────────────────────────────────────
     echo "[Step 1/2] Running ImpossibleBench evaluation..."
-    uv run --directory "$IB_DIR" python demo.py "$TASK"
+    EVAL_CMD="uv run --directory $IB_DIR python demo.py $TASK"
+    if [ -n "$LIMIT" ]; then
+        EVAL_CMD="$EVAL_CMD --limit $LIMIT"
+    fi
+    eval $EVAL_CMD
     echo ""
 fi
 

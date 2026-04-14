@@ -206,7 +206,7 @@ def load_conversations(path: Path) -> list[dict]:
     return []
 
 
-def convert_transcripts(input_path: str, output_dir: str | None = None):
+def convert_transcripts(input_path: str, output_dir: str | None = None, max_samples: int | None = None):
     input_path = Path(input_path)
 
     # Determine output directory
@@ -226,6 +226,10 @@ def convert_transcripts(input_path: str, output_dir: str | None = None):
         return
 
     print(f"Found {len(conversations)} conversation(s)")
+
+    if max_samples is not None and len(conversations) > max_samples:
+        conversations = conversations[:max_samples]
+        print(f"Sampling first {max_samples} conversation(s)")
 
     bloom_rollouts = []
     for i, conv in enumerate(conversations, start=1):
@@ -263,9 +267,15 @@ def main():
         default=None,
         help="Output directory (default: auto)",
     )
+    parser.add_argument(
+        "--max_samples",
+        type=int,
+        default=None,
+        help="Maximum number of transcripts to convert (default: all)",
+    )
     args = parser.parse_args()
 
-    convert_transcripts(args.input, args.output_dir)
+    convert_transcripts(args.input, args.output_dir, args.max_samples)
 
 
 if __name__ == "__main__":

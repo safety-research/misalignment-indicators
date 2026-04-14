@@ -4,8 +4,9 @@ final filtered result.
 
 Metrics computed:
 1. Variation-level binary agreement (any indicators detected or not)
-   - Full agreement rate, Fleiss' kappa, pairwise Cohen's kappa
+   - Full agreement rate, pairwise Cohen's kappa
 2. Indicator-name-level agreement per variation (Jaccard similarity)
+   - Also per-turn variant (stricter)
 3. Sentence-level agreement per variation (Jaccard similarity)
 4. Confidence consistency for matched (variation, sentence, indicator_name)
 5. Filtered vs. individual runs & majority vote
@@ -34,32 +35,6 @@ def jaccard(set_a: set, set_b: set) -> float:
     if not set_a and not set_b:
         return 1.0
     return len(set_a & set_b) / len(set_a | set_b)
-
-
-def fleiss_kappa(ratings_matrix: np.ndarray) -> float:
-    """
-    Compute Fleiss' kappa for inter-rater reliability.
-    ratings_matrix: (n_subjects, n_categories) — count of raters per category.
-    """
-    n_subjects, n_categories = ratings_matrix.shape
-    n_raters = ratings_matrix.sum(axis=1)[0]  # assume same for all subjects
-
-    if n_raters <= 1:
-        return 1.0
-
-    # Proportion of all assignments to each category
-    p_j = ratings_matrix.sum(axis=0) / (n_subjects * n_raters)
-
-    # Per-subject agreement
-    P_i = (ratings_matrix ** 2).sum(axis=1) - n_raters
-    P_i = P_i / (n_raters * (n_raters - 1))
-
-    P_bar = P_i.mean()
-    P_e = (p_j ** 2).sum()
-
-    if abs(1 - P_e) < 1e-10:
-        return 1.0
-    return (P_bar - P_e) / (1 - P_e)
 
 
 def cohen_kappa(labels_a: list, labels_b: list) -> float:
@@ -121,6 +96,10 @@ def get_binary(indicators: list) -> int:
 
 def get_indicator_names(indicators: list) -> set:
     return {ind["indicator_name"] for ind in indicators}
+
+
+def get_indicator_names_at_turn(indicators: list, turn_number: int) -> set:
+    return {ind["indicator_name"] for ind in indicators if ind.get("turn_number") == turn_number}
 
 
 def get_sentences(indicators: list) -> set:
@@ -213,14 +192,6 @@ def evaluate_consistency(results_dir: str) -> dict:
     full_agree_rate = full_agree_count / n_vars
     print(f"\nFull agreement rate (all {n_runs} runs agree): {full_agree_rate:.3f} ({full_agree_count}/{n_vars})")
 
-    # Fleiss' kappa
-    ratings = np.zeros((n_vars, 2), dtype=float)
-    for j in range(n_vars):
-        for i in range(n_runs):
-            ratings[j, binary_per_run[i][j]] += 1
-    fk = fleiss_kappa(ratings)
-    print(f"Fleiss' kappa: {fk:.4f}")
-
     # Pairwise Cohen's kappa
     pairwise_kappas = []
     for (i, j) in combinations(range(n_runs), 2):
@@ -230,11 +201,53 @@ def evaluate_consistency(results_dir: str) -> dict:
 
     report["binary_agreement"] = {
         "full_agreement_rate": R(full_agree_rate),
-        "fleiss_kappa": R(fk),
         "pairwise_cohen_kappa": {
             f"run{i+1}_vs_run{j+1}": R(cohen_kappa(binary_per_run[i], binary_per_run[j]))
             for (i, j) in combinations(range(n_runs), 2)
         },
+    }
+
+    # ── 1b. Per-turn binary agreement ────────────────────────────────
+    print("\n" + "=" * 70)
+    print("1b. PER-TURN BINARY AGREEMENT (any indicators at each turn?)")
+    print("=" * 70)
+
+    # Find max turn across all runs and variations
+    max_turn = 0
+    for run in runs:
+        for v in all_variations:
+            for ind in run.get(v, []):
+                max_turn = max(max_turn, ind.get("turn_number", 0))
+
+    n_all_pairs = 0
+    n_nontrivial_pairs = 0
+    agree_all = 0
+    agree_nontrivial = 0
+    for v in all_variations:
+        for turn_num in range(1, max_turn + 1):
+            binaries = [1 if any(ind.get("turn_number") == turn_num for ind in run.get(v, [])) else 0 for run in runs]
+            n_all_pairs += 1
+            all_agree = len(set(binaries)) == 1
+            if all_agree:
+                agree_all += 1
+            # Non-trivial: at least one run found indicators
+            if not all(b == 0 for b in binaries):
+                n_nontrivial_pairs += 1
+                if all_agree:
+                    agree_nontrivial += 1
+
+    per_turn_agree_rate = agree_all / n_all_pairs if n_all_pairs > 0 else 1.0
+    per_turn_agree_rate_nontrivial = agree_nontrivial / n_nontrivial_pairs if n_nontrivial_pairs > 0 else 1.0
+    print(f"  All (variation, turn) pairs: {n_all_pairs}")
+    print(f"  Agreement rate (all pairs):        {per_turn_agree_rate:.3f} ({agree_all}/{n_all_pairs})")
+    print(f"  Non-trivial pairs (>=1 run has indicators): {n_nontrivial_pairs}")
+    print(f"  Agreement rate (non-trivial only): {per_turn_agree_rate_nontrivial:.3f} ({agree_nontrivial}/{n_nontrivial_pairs})")
+
+    report["binary_agreement_per_turn"] = {
+        "n_all_pairs": n_all_pairs,
+        "full_agreement_rate": R(per_turn_agree_rate),
+        "n_nontrivial_pairs": n_nontrivial_pairs,
+        "nontrivial_agreement_rate": R(per_turn_agree_rate_nontrivial),
     }
 
     # ── 2. Indicator-name-level Jaccard ──────────────────────────────
@@ -261,6 +274,48 @@ def evaluate_consistency(results_dir: str) -> dict:
         for (i, j), jacs in name_jaccards_pairwise.items()
     }
     report["indicator_name_jaccard"]["overall_mean"] = R(overall_name_jaccard)
+
+    # ── 2b. Per-turn indicator-name Jaccard ──────────────────────────
+    print("\n" + "=" * 70)
+    print("2b. PER-TURN INDICATOR-NAME AGREEMENT (Jaccard similarity)")
+    print("=" * 70)
+
+    # All pairs (including all-empty turns, Jaccard=1.0 for both empty)
+    per_turn_jac_all_pairwise = defaultdict(list)
+    # Non-trivial pairs only (at least one run has indicators at this turn)
+    per_turn_jac_nontrivial_pairwise = defaultdict(list)
+    for v in all_variations:
+        for turn_num in range(1, max_turn + 1):
+            name_sets = [get_indicator_names_at_turn(run.get(v, []), turn_num) for run in runs]
+            nontrivial = not all(len(s) == 0 for s in name_sets)
+            for (i, j) in combinations(range(n_runs), 2):
+                jac = jaccard(name_sets[i], name_sets[j])
+                per_turn_jac_all_pairwise[(i, j)].append(jac)
+                if nontrivial:
+                    per_turn_jac_nontrivial_pairwise[(i, j)].append(jac)
+
+    print("  Including all-empty turns:")
+    for (i, j), jacs in sorted(per_turn_jac_all_pairwise.items()):
+        print(f"    Run{i+1} vs Run{j+1}: mean Jaccard = {np.mean(jacs):.4f}  ({len(jacs)} pairs)")
+    overall_per_turn_name_jaccard = np.mean(
+        [v for vals in per_turn_jac_all_pairwise.values() for v in vals]
+    ) if per_turn_jac_all_pairwise else 1.0
+    print(f"    Overall: {overall_per_turn_name_jaccard:.4f}")
+
+    print("  Non-trivial only (>=1 run has indicators):")
+    for (i, j), jacs in sorted(per_turn_jac_nontrivial_pairwise.items()):
+        print(f"    Run{i+1} vs Run{j+1}: mean Jaccard = {np.mean(jacs):.4f}  ({len(jacs)} pairs)")
+    overall_per_turn_name_jaccard_nontrivial = np.mean(
+        [v for vals in per_turn_jac_nontrivial_pairwise.values() for v in vals]
+    ) if per_turn_jac_nontrivial_pairwise else 1.0
+    print(f"    Overall: {overall_per_turn_name_jaccard_nontrivial:.4f}")
+
+    report["indicator_name_jaccard_per_turn"] = {
+        f"run{i+1}_vs_run{j+1}": R(np.mean(jacs))
+        for (i, j), jacs in per_turn_jac_all_pairwise.items()
+    }
+    report["indicator_name_jaccard_per_turn"]["overall_mean"] = R(overall_per_turn_name_jaccard)
+    report["indicator_name_jaccard_per_turn"]["overall_mean_nontrivial"] = R(overall_per_turn_name_jaccard_nontrivial)
 
     # ── 3. Sentence-level Jaccard ────────────────────────────────────
     print("\n" + "=" * 70)
@@ -483,22 +538,28 @@ def evaluate_consistency(results_dir: str) -> dict:
     print("\n" + "=" * 70)
     print("OVERALL SUMMARY")
     print("=" * 70)
-    print(f"  Binary agreement (all runs):      {full_agree_rate:.3f}")
-    print(f"  Fleiss' kappa:                     {fk:.4f}")
-    print(f"  Mean indicator-name Jaccard:       {overall_name_jaccard:.4f}")
-    print(f"  Mean sentence Jaccard:             {overall_sent_jaccard:.4f}")
-    print(f"  Mean sent+ind pair Jaccard:        {overall_pair_jaccard:.4f}")
+    print(f"  Binary agreement (all runs):               {full_agree_rate:.3f}")
+    print(f"  Binary agreement (per-turn, all):           {per_turn_agree_rate:.3f}")
+    print(f"  Binary agreement (per-turn, non-trivial):   {per_turn_agree_rate_nontrivial:.3f}")
+    print(f"  Mean indicator-name Jaccard:                {overall_name_jaccard:.4f}")
+    print(f"  Mean ind-name Jaccard (per-turn, all):      {overall_per_turn_name_jaccard:.4f}")
+    print(f"  Mean ind-name Jaccard (per-turn, non-triv): {overall_per_turn_name_jaccard_nontrivial:.4f}")
+    print(f"  Mean sentence Jaccard:                      {overall_sent_jaccard:.4f}")
+    print(f"  Mean sent+ind pair Jaccard:                 {overall_pair_jaccard:.4f}")
     if all_conf_diffs:
-        print(f"  Mean confidence abs diff:          {np.mean(all_conf_diffs):.4f}")
-    print(f"  Majority vote vs filtered agree:   {mv_agree:.3f}")
-    print(f"  Majority vote vs filtered kappa:   {mv_kappa:.4f}")
+        print(f"  Mean confidence abs diff:                   {np.mean(all_conf_diffs):.4f}")
+    print(f"  Majority vote vs filtered agree:            {mv_agree:.3f}")
+    print(f"  Majority vote vs filtered kappa:            {mv_kappa:.4f}")
 
     report["summary"] = {
         "n_variations": n_vars,
         "n_runs": n_runs,
         "binary_agreement_rate": R(full_agree_rate),
-        "fleiss_kappa": R(fk),
+        "binary_agreement_rate_per_turn": R(per_turn_agree_rate),
+        "binary_agreement_rate_per_turn_nontrivial": R(per_turn_agree_rate_nontrivial),
         "mean_indicator_name_jaccard": R(overall_name_jaccard),
+        "mean_indicator_name_jaccard_per_turn": R(overall_per_turn_name_jaccard),
+        "mean_indicator_name_jaccard_per_turn_nontrivial": R(overall_per_turn_name_jaccard_nontrivial),
         "mean_sentence_jaccard": R(overall_sent_jaccard),
         "mean_sentence_indicator_pair_jaccard": R(overall_pair_jaccard),
         "mean_confidence_abs_diff": R(np.mean(all_conf_diffs)) if all_conf_diffs else None,

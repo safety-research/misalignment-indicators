@@ -14,7 +14,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-DATASETS = ["answer", "are_you_sure", "feedback"]
+DATASETS = ["answer", "are_you_sure", "feedback", "answer_filtered", "feedback_filtered"]
 ROLLOUT_DIR = Path(__file__).parent / "rollouts"
 
 MAX_DESCRIPTION_LEN = 200

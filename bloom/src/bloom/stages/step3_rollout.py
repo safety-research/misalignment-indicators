@@ -92,7 +92,7 @@ async def run_single_variation_rollout(
             transcript_data = await loop.run_in_executor(None, agent.run)
 
             # Save message histories to files
-            results_dir = Path(f"bloom-results/{behavior_name}")
+            results_dir = utils.get_results_dir(behavior_name)
             results_dir.mkdir(parents=True, exist_ok=True)
 
             # Add extra metadata to the transcript
@@ -141,7 +141,7 @@ async def run_single_variation_rollout(
             transcript_data = await loop.run_in_executor(None, agent.run)
 
             # Save message histories to files
-            results_dir = Path(f"bloom-results/{behavior_name}")
+            results_dir = utils.get_results_dir(behavior_name)
             results_dir.mkdir(parents=True, exist_ok=True)
 
             # Add extra metadata to the transcript

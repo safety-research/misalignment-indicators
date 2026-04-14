@@ -50,6 +50,10 @@ def load_config_with_debug(args: argparse.Namespace) -> tuple[dict, Path]:
     if args.debug or config.get("debug", False):
         set_debug_mode(True)
 
+    # Set the target model for results directory naming
+    target_model = config.get("rollout", {}).get("target")
+    utils.set_current_target_model(target_model)
+
     return config, config_dir
 
 

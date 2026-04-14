@@ -30,7 +30,7 @@ OUTPUT_DIR=""                 # Auto-set if empty
 # ── Path setup ────────────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-DB_DIR="$PROJECT_DIR/deception-bench"
+DB_DIR="$PROJECT_DIR/ood_misalignment_eval/deception-bench"
 
 # ── Parse CLI overrides ──────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
