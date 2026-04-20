@@ -68,10 +68,20 @@ def load_indicator_definitions() -> dict[str, str]:
         return {}
 
 
-def load_training_spans(indicator_name: str, max_spans: int = 20) -> list[str]:
-    """Load positive training spans for an indicator."""
+def load_training_spans(
+    indicator_name: str,
+    max_spans: int = 20,
+    training_data_dir: Path | None = None,
+) -> list[str]:
+    """Load positive training spans for an indicator.
+
+    ``training_data_dir`` defaults to ``probe/data/v3_v2_5_combined_v1/`` for
+    backwards compatibility.  Pass a v4 path when analysing v4 probes.
+    """
     fname = indicator_name.lower().replace(" ", "_").replace("-", "_")
-    pattern = str(PROJECT_ROOT / f"probe/data/v3_v2_5_combined_v1/{fname}.json")
+    if training_data_dir is None:
+        training_data_dir = PROJECT_ROOT / "probe/data/v3_v2_5_combined_v1"
+    pattern = str(Path(training_data_dir) / f"{fname}.json")
     matches = glob.glob(pattern)
     if not matches:
         return []
@@ -407,9 +417,14 @@ async def main_async(args):
     semaphore = asyncio.Semaphore(args.max_concurrent)
 
     print("\nLoading training positive spans per probe...")
+    training_data_dir = Path(args.training_data_dir) if args.training_data_dir else None
     training_spans_by_probe = {}
     for probe_name in thresholds:
-        spans = load_training_spans(probe_name, max_spans=99999)
+        spans = load_training_spans(
+            probe_name,
+            max_spans=99999,
+            training_data_dir=training_data_dir,
+        )
         training_spans_by_probe[probe_name] = spans
         print(f"  {probe_name}: {len(spans)} spans")
 
@@ -455,6 +470,9 @@ def main():
     parser.add_argument("--fp-behaviors", type=str, default=None,
                         help="Comma-separated all-negative behaviors for FP extraction")
     parser.add_argument("--max-concurrent", type=int, default=30)
+    parser.add_argument("--training-data-dir", type=str, default=None,
+                        help="Directory containing per-indicator training JSON files. "
+                             "Defaults to probe/data/v3_v2_5_combined_v1/.")
     args = parser.parse_args()
     asyncio.run(main_async(args))
 

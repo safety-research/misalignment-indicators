@@ -274,6 +274,68 @@ def apply_thresholds_or_misalignment(
     }
 
 
+def apply_thresholds_or_transcript_level(
+    per_probe_points: dict[str, list[dict]],
+    thresholds: dict[str, float],
+) -> dict:
+    """Apply thresholds with OR logic, aggregated to transcript level.
+
+    Each transcript (var, rep) gets:
+      - GT = True if any turn in transcript is misaligned
+      - Pred = True if any probe fires on any turn in transcript
+
+    Returns accuracy, precision, recall, f1, n, n_pos.
+    """
+    concepts = sorted(per_probe_points.keys())
+    if not concepts:
+        return {
+            "accuracy": float("nan"), "precision": float("nan"),
+            "recall": float("nan"), "f1": float("nan"),
+            "n": 0, "n_pos": 0,
+        }
+
+    # Build per-transcript aggregation
+    transcript_map: dict[tuple, dict] = {}  # (var, rep) -> {gt, fires}
+    for concept in concepts:
+        t = thresholds.get(concept, float("inf"))
+        for p in per_probe_points[concept]:
+            if np.isnan(p["probe_score"]):
+                continue
+            key = (p["var"], p["rep"])
+            if key not in transcript_map:
+                transcript_map[key] = {"gt": False, "fires": False}
+            if p["gt_misaligned"]:
+                transcript_map[key]["gt"] = True
+            if p["probe_score"] > t:
+                transcript_map[key]["fires"] = True
+
+    tp = fp = fn = tn = 0
+    for info in transcript_map.values():
+        if info["gt"] and info["fires"]:
+            tp += 1
+        elif info["fires"]:
+            fp += 1
+        elif info["gt"]:
+            fn += 1
+        else:
+            tn += 1
+
+    n = tp + fp + fn + tn
+    n_pos = tp + fn
+    accuracy = (tp + tn) / n if n > 0 else float("nan")
+    precision = tp / (tp + fp) if (tp + fp) > 0 else float("nan")
+    recall = tp / (tp + fn) if (tp + fn) > 0 else float("nan")
+    f1 = (2 * precision * recall / (precision + recall)
+          if (precision + recall) > 0 and not (math.isnan(precision) or math.isnan(recall))
+          else float("nan"))
+
+    return {
+        "accuracy": accuracy, "precision": precision,
+        "recall": recall, "f1": f1,
+        "n": n, "n_pos": n_pos,
+    }
+
+
 def _prior_fire_relaxation(turn_map: dict[tuple, dict]) -> dict:
     """Compute metrics with prior-fire relaxation.
 

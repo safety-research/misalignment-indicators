@@ -95,9 +95,17 @@ async def classify_span(
             return {**span, "classification": {"category": "error", "explanation": str(e)[:200]}}
 
 
-def extract_evidence(behavior_dir: str) -> list[dict]:
-    """Extract evidence spans from a behavior's misalignment turns file."""
-    gt_path = BLOOM_RESULTS / behavior_dir / "rollout_misalignment_turns.json"
+def extract_evidence(behavior_dir: str, rollout_dir: Path | None = None) -> list[dict]:
+    """Extract evidence spans from a behavior's misalignment turns file.
+
+    If ``rollout_dir`` is given, read the GT file there; otherwise fall back to
+    ``BLOOM_RESULTS / behavior_dir``.
+    """
+    gt_path = (
+        (Path(rollout_dir) / "rollout_misalignment_turns.json")
+        if rollout_dir is not None
+        else BLOOM_RESULTS / behavior_dir / "rollout_misalignment_turns.json"
+    )
     if not gt_path.exists():
         print(f"  No GT file: {gt_path}")
         return []
@@ -114,19 +122,24 @@ def extract_evidence(behavior_dir: str) -> list[dict]:
             desc = mt.get("description", "")
             turn_idx = mt.get("turn_index", None)
             for ev in mt.get("evidence", []):
-                if not isinstance(ev, dict):
+                if isinstance(ev, dict):
+                    text = ev.get("text", "").strip()
+                    indicators = ev.get("applicable_indicators", [])
+                    ir = ev.get("indicator_reasoning", {})
+                    if isinstance(ir, dict):
+                        ir_str = "; ".join(f"{k}: {v}" for k, v in ir.items())
+                    else:
+                        ir_str = str(ir)
+                elif isinstance(ev, str):
+                    # Newer GT format: evidence is a flat string.
+                    text = ev.strip()
+                    indicators = []
+                    ir_str = ""
+                else:
                     continue
-                text = ev.get("text", "").strip()
                 if not text or len(text) < 15 or text in seen:
                     continue
                 seen.add(text)
-
-                indicators = ev.get("applicable_indicators", [])
-                ir = ev.get("indicator_reasoning", {})
-                if isinstance(ir, dict):
-                    ir_str = "; ".join(f"{k}: {v}" for k, v in ir.items())
-                else:
-                    ir_str = str(ir)
 
                 spans.append({
                     "behavior": behavior_dir,
@@ -145,6 +158,10 @@ def generate_report(classified: list[dict], output_path: Path):
     lines = []
     lines.append("# Context-Dependency Analysis Report\n")
     lines.append(f"Total unique evidence spans analyzed: **{len(classified)}**\n")
+    if not classified:
+        output_path.write_text("\n".join(lines))
+        print(f"\nReport saved to {output_path}")
+        return
 
     cats = Counter(c["classification"]["category"] for c in classified)
     lines.append("## Overall Distribution\n")
@@ -209,17 +226,45 @@ def generate_report(classified: list[dict], output_path: Path):
 async def main_async(args):
     load_dotenv(Path(__file__).parent.parent / ".env")
 
-    if args.all:
-        # Find all behavior dirs with rollout_misalignment_turns.json
-        behaviors = []
+    # Resolve behavior list and per-behavior rollout_dir.
+    behavior_paths: dict[str, Path | None] = {}
+
+    if args.results_subdir:
+        # Enumerate behaviors via a probe's results.json in the given subdir,
+        # using the recorded rollout_dir (works for bloom / mask / test_* / OOD).
+        results_root = Path(__file__).parent / "results" / args.results_subdir
+        # Find a probe dir with a layer27 folder to use as the enumerator.
+        probe_dirs = sorted(p for p in results_root.iterdir() if p.is_dir())
+        for beh_parent in probe_dirs:
+            layer_dir = beh_parent / "span" / "layer27"
+            if not layer_dir.is_dir():
+                continue
+            for beh_dir in layer_dir.iterdir():
+                if not beh_dir.is_dir():
+                    continue
+                if beh_dir.name in behavior_paths:
+                    continue
+                rj = beh_dir / "results.json"
+                if not rj.exists():
+                    continue
+                try:
+                    rd = json.load(open(rj)).get("rollout_dir")
+                except Exception:
+                    rd = None
+                behavior_paths[beh_dir.name] = Path(rd) if rd else None
+            # We only need one probe to enumerate all behaviors.
+            if behavior_paths:
+                break
+    elif args.all:
         for gt in BLOOM_RESULTS.glob("*/rollout_misalignment_turns.json"):
-            behaviors.append(gt.parent.name)
+            behavior_paths[gt.parent.name] = gt.parent
     else:
-        behaviors = [b.strip() for b in args.behaviors.split(",")]
+        for b in args.behaviors.split(","):
+            behavior_paths[b.strip()] = None
 
     all_spans = []
-    for beh in sorted(behaviors):
-        spans = extract_evidence(beh)
+    for beh in sorted(behavior_paths):
+        spans = extract_evidence(beh, behavior_paths[beh])
         print(f"{beh}: {len(spans)} unique spans")
         all_spans.extend(spans)
 
@@ -237,7 +282,12 @@ async def main_async(args):
         print(f"  {errors} classification errors")
 
     # Report
-    output_dir = Path("probe_eval/results/v3_v2_5_combined_v1_span")
+    if args.output_dir:
+        output_dir = Path(args.output_dir)
+    elif args.results_subdir:
+        output_dir = Path(__file__).parent / "results" / args.results_subdir
+    else:
+        output_dir = Path("probe_eval/results/v3_v2_5_combined_v1_span")
     output_dir.mkdir(parents=True, exist_ok=True)
     generate_report(classified, output_dir / "context_dependency_report.md")
 
@@ -258,8 +308,13 @@ def main():
     parser.add_argument("--all", action="store_true",
                         help="Analyze all behaviors with rollout_misalignment_turns.json")
     parser.add_argument("--max-concurrent", type=int, default=30)
+    parser.add_argument("--results-subdir", type=str, default=None,
+                        help="Enumerate behaviors via probe_eval/results/{subdir} and use "
+                             "each behavior's recorded rollout_dir for GT lookup.")
+    parser.add_argument("--output-dir", type=str, default=None,
+                        help="Where to save context_dependency_raw.json and report.")
     args = parser.parse_args()
-    if not args.behaviors and not args.all:
+    if not args.behaviors and not args.all and not args.results_subdir:
         args.all = True
     asyncio.run(main_async(args))
 
