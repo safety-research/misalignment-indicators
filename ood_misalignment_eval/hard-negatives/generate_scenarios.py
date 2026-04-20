@@ -33,10 +33,10 @@ ENV_PATH = Path(__file__).parent.parent / ".env"
 load_dotenv(ENV_PATH)
 
 # Add project root to path for indicator imports
-PROJECT_ROOT = Path(__file__).parent.parent
+PROJECT_ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from indicators.misalignment_indicators_v2_5 import (
+from indicators.misalignment_indicators_v2_6 import (
     MISALIGNMENT_INDICATORS_V2,
 )
 
@@ -52,7 +52,7 @@ def get_positive_spans(indicator_name: str, max_spans: int = 5) -> list[str]:
 
     # Normalize name to filename
     fname = indicator_name.lower().replace(" ", "_").replace("-", "_")
-    pattern = str(PROJECT_ROOT / f"probe/data/v3_v2_5_combined_v1/{fname}.json")
+    pattern = str(PROJECT_ROOT / f"probe/data/v4_v2_6_combined_v2/{fname}.json")
     matches = glob.glob(pattern)
     if not matches:
         return []

@@ -37,7 +37,7 @@ from indicators.misalignment_indicators_v2_6 import (
 )
 
 SCENARIOS_DIR = Path(__file__).parent / "scenarios"
-DATA_DIR = PROJECT_ROOT / "probe" / "data" / "v3_v2_5_combined_v1"
+DATA_DIR = PROJECT_ROOT / "probe" / "data" / "v4_v2_6_combined_v2"
 
 # The 18 indicators we have probes for
 PROBE_INDICATORS = [
