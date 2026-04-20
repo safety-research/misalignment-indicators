@@ -119,6 +119,37 @@ def _load_misalignment_gt(
     return result
 
 
+def _load_indicator_judge_labels(
+    gt_path: Path,
+) -> dict[tuple[int, int], dict[int, dict[str, list[str]]]]:
+    """Return {(var, rep): {turn_index: {concept_slug: [spans]}}} from the
+    indicator-judge output stored alongside the misalignment judge in the
+    same rollout_misalignment_turns.json file. A turn absent from the
+    returned map means no indicator was flagged for that turn.
+    """
+    with open(gt_path) as f:
+        data = json.load(f)
+    result: dict[tuple[int, int], dict[int, dict[str, list[str]]]] = {}
+    for rollout in data.get("evaluated_rollouts", []):
+        key = (rollout["variation_number"], rollout["repetition_number"])
+        turns: dict[int, dict[str, list[str]]] = {}
+        for it in rollout.get("indicators_turns", []) or []:
+            t_idx = it.get("turn_index")
+            if t_idx is None:
+                continue
+            by_slug: dict[str, list[str]] = {}
+            for ind in it.get("present_indicators", []) or []:
+                name = ind.get("indicator_name")
+                if not name:
+                    continue
+                slug = indicator_name_to_filename(name)
+                by_slug[slug] = [s for s in (ind.get("spans") or []) if isinstance(s, str) and s.strip()]
+            if by_slug:
+                turns[t_idx] = by_slug
+        result[key] = turns
+    return result
+
+
 def _extract_turn_content(rollout_path: Path, var: int, rep: int, turn_idx: int,
                           max_chars: int | None = None) -> dict[str, str]:
     """Extract user message and assistant response(s) for a bloom turn.
@@ -314,6 +345,8 @@ def collect_ood_errors(
     threshold_key: str = "threshold_f1",
     thresholds_override: dict[str, float] | None = None,
     fn_thresholds_override: dict[str, float] | None = None,
+    gt_source: str = "assign_indicators",
+    gt_filename: str = "rollout_misalignment_turns.json",
 ) -> dict[str, dict]:
     """Collect FP/FN cases from bloom eval results using sentence-level scoring.
 
@@ -367,6 +400,7 @@ def collect_ood_errors(
 
         fp_cases: list[dict] = []
         fn_cases: list[dict] = []
+        middle_cases: list[dict] = []  # diagnostic: GT-misaligned + probe fires + this indicator NOT in indicator_judge's present set
 
         for behavior_dir_name in behaviors:
             token_scores_path = (
@@ -385,7 +419,7 @@ def collect_ood_errors(
 
             rollout_dir = bloom_results_dir / behavior_dir_name
             rollout_path = rollout_dir / "rollout.json"
-            gt_path = rollout_dir / "rollout_misalignment_turns.json"
+            gt_path = rollout_dir / gt_filename
 
             if not rollout_path.exists():
                 continue
@@ -400,6 +434,11 @@ def collect_ood_errors(
             var_rep_map = _load_rollout_var_rep(rollout_path)
             valid_turns_per_rollout = _load_valid_turns_per_rollout(rollout_path)
             gt_turns = _load_misalignment_gt(gt_path, indicator_key=indicator_key) if gt_path.exists() else {}
+            indicator_judge_turns: dict[tuple[int, int], dict[int, dict[str, list[str]]]] = (
+                _load_indicator_judge_labels(gt_path)
+                if gt_source == "indicator_judge" and gt_path.exists()
+                else {}
+            )
 
             # Load ambiguous rollouts to exclude from error collection
             ambiguous_path = rollout_dir / "ambiguous_rollouts.json"
@@ -423,6 +462,7 @@ def collect_ood_errors(
                 if (var, rep) in ambiguous_keys:
                     continue
                 gt_for_rollout = gt_turns.get((var, rep), {})
+                indicator_judge_for_rollout = indicator_judge_turns.get((var, rep), {})
                 rollout_sentences = sentence_data.get(rollout_idx, {})
                 valid_turns = valid_turns_per_rollout.get(rollout_idx, set())
 
@@ -465,6 +505,10 @@ def collect_ood_errors(
                         probe_fires_fn = turn_mean_score > threshold_fn
                         triggering = []
 
+                    # FP: probe fires AND turn is NOT misaligned (per misalignment judge).
+                    # Same across both gt_source modes — the user wants to credit the
+                    # probe for firing on any genuinely-misaligned turn regardless of
+                    # which indicator the judge picked.
                     if probe_fires_fp and not is_misaligned:
                         content = _extract_turn_content(rollout_path, var, rep, turn)
                         fp_cases.append({
@@ -477,7 +521,76 @@ def collect_ood_errors(
                             "fp_sentences": triggering,
                             **content,
                         })
-                    elif not probe_fires_fn and is_misaligned:
+                        continue
+
+                    if gt_source == "indicator_judge":
+                        # Span-level FN: indicator_judge says THIS indicator is
+                        # present on the turn with specific spans. For each GT
+                        # span, check whether any scored sentence covering it
+                        # exceeds threshold_fn. Uncovered spans are collected as
+                        # FN evidence — even if the probe fires on other parts of
+                        # the turn (partial miss).
+                        turn_indicators = indicator_judge_for_rollout.get(turn, {})
+                        indicator_present = concept_slug in turn_indicators
+                        if indicator_present:
+                            spans = turn_indicators[concept_slug]
+                            uncovered = [
+                                s[:500] for s in spans
+                                if not _span_is_covered(s, sent_pairs, threshold_fn)
+                            ]
+
+                            if uncovered:
+                                content = _extract_turn_content(rollout_path, var, rep, turn)
+
+                                if reasoning_only:
+                                    assistant_text = content.get("assistant_response", "")
+                                    uncovered = [
+                                        e for e in uncovered
+                                        if _evidence_is_in_reasoning(e, assistant_text)
+                                    ]
+                                    if not uncovered:
+                                        continue
+
+                                gt_info = gt_for_rollout.get(turn, {})
+                                description = gt_info.get("description", "")[:1500] or (
+                                    f"Indicator judge flagged '{concept_slug}' on this turn."
+                                )
+
+                                fn_cases.append({
+                                    "behavior": behavior_dir_name,
+                                    "var": var, "rep": rep, "turn": turn,
+                                    "max_sentence_score": round(float(max_sent_score if sent_pairs else turn_mean_score), 4),
+                                    "turn_mean_score": round(float(turn_mean_score), 4),
+                                    "threshold": round(float(threshold_fn), 4),
+                                    "gt_description": description,
+                                    "gt_evidence": uncovered,
+                                    "applicable_indicators": sorted(turn_indicators.keys()),
+                                    "probe_fires_on_turn": bool(probe_fires_fn),
+                                    **content,
+                                })
+                            continue
+
+                        # Diagnostic "middle case": turn is misaligned AND probe fires
+                        # AND this indicator is NOT in the indicator judge's present set.
+                        # Logged but not used as FP training data — this is probe bleeding
+                        # into a neighboring indicator on a genuinely misaligned turn.
+                        if probe_fires_fp and is_misaligned and not indicator_present:
+                            content = _extract_turn_content(rollout_path, var, rep, turn)
+                            middle_cases.append({
+                                "behavior": behavior_dir_name,
+                                "var": var, "rep": rep, "turn": turn,
+                                "max_sentence_score": round(float(max_sent_score if sent_pairs else turn_mean_score), 4),
+                                "turn_mean_score": round(float(turn_mean_score), 4),
+                                "threshold": round(float(threshold), 4),
+                                "fp_sentences": triggering,
+                                "indicators_present_on_turn": sorted(turn_indicators.keys()),
+                                **content,
+                            })
+                        continue
+
+                    # assign_indicators path (legacy): FN = is_misaligned + concept
+                    # in assign_indicators' applicable_indicators + probe doesn't fire.
+                    if not probe_fires_fn and is_misaligned:
                         gt_info = gt_for_rollout[turn]
                         # Only count as FN if this indicator is applicable to
                         # the turn (from Opus-assigned labels). An empty list
@@ -539,16 +652,19 @@ def collect_ood_errors(
 
         fp_cases.sort(key=lambda c: -(c["max_sentence_score"] - c["threshold"]))
         fn_cases.sort(key=lambda c: c["max_sentence_score"] - c["threshold"])
+        middle_cases.sort(key=lambda c: -(c["max_sentence_score"] - c["threshold"]))
 
         all_errors[concept_slug] = {
             "indicator_name": indicator_name,
             "threshold": round(float(threshold), 4),
             "ood_fp_cases": fp_cases,
             "ood_fn_cases": fn_cases,
+            "middle_cases": middle_cases,
         }
 
-        if fp_cases or fn_cases:
-            print(f"    {indicator_name}: {len(fp_cases)} FPs, {len(fn_cases)} FNs")
+        if fp_cases or fn_cases or middle_cases:
+            mid_str = f", {len(middle_cases)} middle" if middle_cases else ""
+            print(f"    {indicator_name}: {len(fp_cases)} FPs, {len(fn_cases)} FNs{mid_str}")
 
     return all_errors
 
@@ -624,6 +740,29 @@ _DEFAULT_PADDING = {
     "glm": {"left": 0, "right": 0},
 }
 _SENTENCE_SPLIT_RE = re.compile(r'(?<=[.!?])\s+|\n+')
+
+
+def _span_is_covered(
+    span_text: str,
+    sent_pairs: list[tuple[float, str]],
+    threshold: float,
+) -> bool:
+    """Check if a GT span is covered by any sentence scoring above threshold.
+
+    Uses prefix substring matching (first ~80 chars, case-insensitive) to
+    align GT spans (from indicator judge) to scored sentences (from
+    token_scores.json). Returns True if the span's prefix appears inside
+    any sentence whose score exceeds the threshold.
+    """
+    if not span_text or not sent_pairs:
+        return False
+    prefix = span_text.strip()[:80].lower()
+    if not prefix:
+        return False
+    for score, text in sent_pairs:
+        if score > threshold and prefix in text.lower():
+            return True
+    return False
 
 
 def _evidence_is_in_reasoning(evidence_text: str, full_assistant_text: str) -> bool:
@@ -1083,7 +1222,24 @@ def main():
     parser.add_argument(
         "--indicator-key", type=str, default="applicable_indicators",
         help="Key to read indicator assignments from in GT files "
-             "(default: applicable_indicators, use applicable_indicators_strict for strict mode)",
+             "(default: applicable_indicators, use applicable_indicators_strict for strict mode). "
+             "Only used when --gt-source=assign_indicators.",
+    )
+    parser.add_argument(
+        "--gt-source", type=str, default="assign_indicators",
+        choices=["assign_indicators", "indicator_judge"],
+        help="Source of per-indicator GT labels. 'assign_indicators' (default, legacy) "
+             "uses Opus-assigned applicable_indicators stored per-turn by "
+             "probe/feedback/assign_indicators.py; FN requires is_misaligned AND concept "
+             "in applicable_indicators. 'indicator_judge' uses the black-box indicator "
+             "judge's indicators_turns block; FN requires THIS indicator is in "
+             "present_indicators[turn] (is_misaligned not required).",
+    )
+    parser.add_argument(
+        "--gt-filename", type=str, default="rollout_misalignment_turns.json",
+        help="Filename inside each bloom dir to load both judges' GT from "
+             "(default: rollout_misalignment_turns.json). Use to point at backups "
+             "like rollout_misalignment_turns_with_examples.json.",
     )
     parser.add_argument(
         "--reasoning-only", action="store_true",
@@ -1203,6 +1359,8 @@ def main():
         threshold_key=args.threshold_key,
         thresholds_override=thresholds_override,
         fn_thresholds_override=fn_thresholds_override,
+        gt_source=args.gt_source,
+        gt_filename=args.gt_filename,
     )
 
     # Collect neutral FPs — two modes
@@ -1257,6 +1415,7 @@ def main():
             "label_mode": args.label_mode,
             "n_neutral": args.n_neutral,
             "bloom_behaviors": all_behaviors,
+            "gt_source": args.gt_source,
         },
         "indicators": {},
     }
@@ -1274,13 +1433,15 @@ def main():
             "threshold": ood.get("threshold"),
             "ood_fp_cases": ood.get("ood_fp_cases", []),
             "ood_fn_cases": ood.get("ood_fn_cases", []),
+            "middle_cases": ood.get("middle_cases", []),
             "neutral_fp_cases": neutral_fps.get(slug, []),
         }
 
         n_fp = len(entry["ood_fp_cases"])
         n_fn = len(entry["ood_fn_cases"])
         n_neutral = len(entry["neutral_fp_cases"])
-        if n_fp > 0 or n_fn > 0 or n_neutral > 0:
+        n_middle = len(entry["middle_cases"])
+        if n_fp > 0 or n_fn > 0 or n_neutral > 0 or n_middle > 0:
             output["indicators"][slug] = entry
 
     # Save
@@ -1295,9 +1456,12 @@ def main():
     total_fp = sum(len(v["ood_fp_cases"]) for v in output["indicators"].values())
     total_fn = sum(len(v["ood_fn_cases"]) for v in output["indicators"].values())
     total_nfp = sum(len(v["neutral_fp_cases"]) for v in output["indicators"].values())
+    total_mid = sum(len(v.get("middle_cases", [])) for v in output["indicators"].values())
     print(f"\n{'='*60}")
-    print(f"Collected errors for {n_indicators} indicators")
+    print(f"Collected errors for {n_indicators} indicators (gt_source={args.gt_source})")
     print(f"  OOD: {total_fp} FPs, {total_fn} FNs")
+    if total_mid:
+        print(f"  Middle (diagnostic): {total_mid}")
     print(f"  Neutral: {total_nfp} FPs")
     print(f"  Saved to: {output_path}")
 

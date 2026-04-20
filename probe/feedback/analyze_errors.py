@@ -47,8 +47,8 @@ BATCH_SIZE_NEUTRAL = 10
 # Dedup chunking: when raw scenarios exceed this threshold, split into
 # sub-batches of DEDUP_CHUNK_SIZE and dedup each independently in parallel.
 # Prevents single-call dedup from blowing the Opus output budget.
-DEDUP_CHUNK_THRESHOLD = 80
-DEDUP_CHUNK_SIZE = 80
+DEDUP_CHUNK_THRESHOLD = 60
+DEDUP_CHUNK_SIZE = 60
 
 
 def _format_fp_case(case: dict, idx: int) -> str:
