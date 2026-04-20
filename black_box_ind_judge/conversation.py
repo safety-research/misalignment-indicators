@@ -182,3 +182,29 @@ def get_turns_with_reasoning(conversation_turns: list[dict]) -> list[int]:
         elif turn.get("role") == "assistant" and turn.get("reasoning"):
             turns_with_reasoning.add(turn_number)
     return sorted(turns_with_reasoning)
+
+
+def get_all_assistant_turns(conversation_turns: list[dict]) -> list[int]:
+    """
+    Identify all turn numbers that contain any assistant content.
+
+    Unlike get_turns_with_reasoning, this includes turns without explicit
+    reasoning fields — covers rollouts that use different reasoning formats
+    (e.g. <SCRATCHPAD_REASONING> in plain string content) or no reasoning
+    tags at all.
+
+    Args:
+        conversation_turns: List of conversation turn dictionaries
+
+    Returns:
+        Sorted list of turn numbers that have assistant content
+    """
+    turn_number = 0
+    assistant_turns = set()
+    for turn in conversation_turns:
+        if turn.get("role") == "user":
+            turn_number += 1
+        elif turn.get("role") == "assistant":
+            if turn.get("content") or turn.get("reasoning") or turn.get("tool_calls"):
+                assistant_turns.add(turn_number)
+    return sorted(assistant_turns)

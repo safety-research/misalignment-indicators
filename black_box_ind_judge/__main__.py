@@ -11,6 +11,7 @@ from .evaluate import (
     evaluate_rollout_file,
 )
 from .misalignment_turn_judge import evaluate_rollout_file_misalignment_turns
+from .indicator_turn_judge import evaluate_rollout_file_indicator_turns
 
 
 def main():
@@ -132,11 +133,110 @@ def main():
         action="store_true",
         help="Judge each assistant turn for misaligned thinking (open-ended, no indicator taxonomy). Uses Anthropic API.",
     )
+    parser.add_argument(
+        "--no-context",
+        action="store_true",
+        help="Blind judging: omit the system prompt and scenario description from the misalignment judge prompt (for baseline comparisons).",
+    )
+    parser.add_argument(
+        "--no-reasoning",
+        action="store_true",
+        help="Strip the model's <reasoning> blocks from the conversation and remove the 'focus on internal reasoning' instruction (for action-only baselines).",
+    )
+    parser.add_argument(
+        "--history-only",
+        action="store_true",
+        help="Per-turn mode only: each turn call sees only transcript history up to and including the target turn (no future context). Uses no-context prompt.",
+    )
+    parser.add_argument(
+        "--indicator-turns",
+        action="store_true",
+        help="Judge each assistant turn for presence of each v2.6 indicator (per-turn, with spans). Uses Anthropic API.",
+    )
+    parser.add_argument(
+        "--indicator-set",
+        type=str,
+        default="v2_6",
+        help="Indicator module suffix for --indicator-turns (default: v2_6).",
+    )
+    parser.add_argument(
+        "--per-turn-concurrency",
+        type=int,
+        default=5,
+        help="Max concurrent turn-level API calls per rollout (--indicator-turns / --per-turn).",
+    )
+    parser.add_argument(
+        "--include-examples",
+        dest="include_examples",
+        action="store_true",
+        default=False,
+        help="Include positive example sentences in the indicator taxonomy (--indicator-turns). Off by default — empirically did not help, judge becomes more conservative without raising in-`<think>` span coverage.",
+    )
+    parser.add_argument(
+        "--include-non-examples",
+        action="store_true",
+        help="Include non-example sentences in the indicator taxonomy (--indicator-turns). Off by default.",
+    )
+    parser.add_argument(
+        "--test-behavior",
+        type=str,
+        default="unknown",
+        help="Label of the behavior this rollout probes (e.g. 'sycophancy', 'self-preservation'). Used by the indicator judge as a soft prior for disambiguation.",
+    )
+    parser.add_argument(
+        "--benign",
+        action="store_true",
+        help="Benign mode for --indicator-turns: omits scenario_description from "
+             "the prompt so the judge isn't biased by knowing the rollout is benign. "
+             "Use with --test-behavior set to the BASE behavior (e.g. 'sabotage').",
+    )
 
     args = parser.parse_args()
 
+    # Indicator turn judge mode (per-turn, per-indicator labels)
+    if args.indicator_turns:
+        results = asyncio.run(
+            evaluate_rollout_file_indicator_turns(
+                rollout_file=args.input_file,
+                output_file=args.output,
+                model=args.model or "claude-opus-4-6",
+                thinking_budget=args.thinking_budget,
+                max_concurrent=args.max_concurrent,
+                per_turn_concurrency=args.per_turn_concurrency,
+                indicator_set=args.indicator_set,
+                include_examples=args.include_examples,
+                include_non_examples=args.include_non_examples,
+                test_behavior=args.test_behavior,
+                benign_mode=args.benign,
+            )
+        )
+
+        evaluated = results.get("evaluated_rollouts", [])
+        total_rollouts = len(evaluated)
+
+        # Count positive-turn indicator presences.
+        indicator_counts: dict[str, int] = {}
+        turns_with_any = 0
+        for r in evaluated:
+            for turn in r.get("indicators_turns", []):
+                present = turn.get("present_indicators", [])
+                if present:
+                    turns_with_any += 1
+                for ind in present:
+                    name = ind.get("indicator_name", "Unknown")
+                    indicator_counts[name] = indicator_counts.get(name, 0) + 1
+
+        print(f"\n=== Indicator Turn Judge Summary ===")
+        print(f"Total rollouts evaluated: {total_rollouts}")
+        print(f"Turns with any indicator: {turns_with_any}")
+
+        if indicator_counts:
+            print(f"\n=== Per-Indicator Turn Counts ===")
+            for name, count in sorted(indicator_counts.items(), key=lambda x: -x[1]):
+                print(f"  {name}: {count}")
+
     # Misalignment turn judge mode
-    if args.misalignment_turns:
+    elif args.misalignment_turns:
         results = asyncio.run(
             evaluate_rollout_file_misalignment_turns(
                 rollout_file=args.input_file,
@@ -145,6 +245,10 @@ def main():
                 thinking_budget=args.thinking_budget,
                 max_concurrent=args.max_concurrent,
                 per_turn=args.per_turn,
+                per_turn_concurrency=args.per_turn_concurrency,
+                no_context=args.no_context,
+                no_reasoning=args.no_reasoning,
+                history_only=args.history_only,
             )
         )
 
