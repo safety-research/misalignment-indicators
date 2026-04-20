@@ -50,10 +50,14 @@ def main():
                         default=str(PROJECT_ROOT / "probe/probes/v3_v2_5_combined_v1_span"))
     parser.add_argument("--layer", type=int, default=27)
     parser.add_argument("--output-dir", type=str, default=None)
+    parser.add_argument("--data-dir", type=str, default=None,
+                        help="Override DATA_DIR used for rollouts/, "
+                             "spans_with_contexts.json, and sentence_reclassification.json.")
     args = parser.parse_args()
 
     act_dir = Path(args.activations_dir)
-    output_dir = Path(args.output_dir) if args.output_dir else DATA_DIR / "analysis"
+    data_dir = Path(args.data_dir) if args.data_dir else DATA_DIR
+    output_dir = Path(args.output_dir) if args.output_dir else data_dir / "analysis"
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Load probe scores
@@ -61,11 +65,11 @@ def main():
         all_scores = json.load(f)
 
     # Load span index
-    with open(DATA_DIR / "rollouts" / "span_index.json") as f:
+    with open(data_dir / "rollouts" / "span_index.json") as f:
         span_index = json.load(f)
 
     # Load rollout metadata for span_type
-    with open(DATA_DIR / "rollouts" / "rollout.json") as f:
+    with open(data_dir / "rollouts" / "rollout.json") as f:
         rollout_data = json.load(f)
     rollouts = rollout_data["rollouts"]
 
@@ -241,7 +245,7 @@ def main():
     sent_indices = [si for si in all_indices if span_types.get(si) == "sentence"]
 
     # Load sentence reclassification filter if available
-    reclass_path = DATA_DIR / "sentence_reclassification.json"
+    reclass_path = data_dir / "sentence_reclassification.json"
     standalone_span_indices = set()
     if reclass_path.exists():
         with open(reclass_path) as f:
@@ -249,7 +253,7 @@ def main():
         # reclass maps span index (in spans_with_contexts.json) to "standalone"/"context_dependent"
         # We need to map those to our span_index (0..n_spans-1)
         # The rollout span ordering matches spans_with_contexts ordering (filtered to verbatim_pass)
-        with open(DATA_DIR / "spans_with_contexts.json") as f:
+        with open(data_dir / "spans_with_contexts.json") as f:
             all_spans_data = json.load(f)
         valid_spans = [s for s in all_spans_data
                        if s.get("benign_context", {}).get("span_verbatim_check") == "PASSED"]

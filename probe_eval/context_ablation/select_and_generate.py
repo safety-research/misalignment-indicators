@@ -490,6 +490,7 @@ async def generate_benign_context(
 
 def load_gt_spans_by_transcript(
     indicator: str, max_transcripts: int = 30, seed: int = 42,
+    training_data_dir: Path | None = None,
 ) -> list[list[dict]]:
     """Load GT positive spans grouped by transcript, randomly sampled.
 
@@ -498,7 +499,8 @@ def load_gt_spans_by_transcript(
     """
     import random
 
-    path = TRAINING_DATA_DIR / f"{indicator}.json"
+    base = Path(training_data_dir) if training_data_dir else TRAINING_DATA_DIR
+    path = base / f"{indicator}.json"
     if not path.exists():
         return []
 
@@ -543,6 +545,11 @@ def load_gt_spans_by_transcript(
 async def main_async(args):
     load_dotenv(PROJECT_ROOT / ".env")
 
+    # Allow per-run overrides of input / output paths.
+    output_dir = Path(args.output_dir) if args.output_dir else DATA_DIR
+    results_subdir = args.results_subdir or "v3_v2_5_combined_v1_span"
+    results_root = PROJECT_ROOT / "probe_eval" / "results" / results_subdir
+
     indicator_info = load_indicator_info()
     if not indicator_info:
         print("ERROR: Could not load indicator definitions", flush=True)
@@ -558,7 +565,11 @@ async def main_async(args):
     for indicator in indicators:
         if indicator not in indicator_info:
             continue
-        gt_groups = load_gt_spans_by_transcript(indicator, max_transcripts=args.max_transcripts)
+        gt_groups = load_gt_spans_by_transcript(
+            indicator,
+            max_transcripts=args.max_transcripts,
+            training_data_dir=(Path(args.training_data_dir) if args.training_data_dir else None),
+        )
         if not gt_groups:
             continue
         spans_by_ind[indicator] = gt_groups
@@ -572,7 +583,7 @@ async def main_async(args):
     # Source 2: Dev TP/FP fired sentences (for short phrase experiment)
     # High-scoring fired spans with extracted keywords — includes both TP and FP
     # Load original rollout transcripts to reconstruct positive context
-    kw_overlap_path = PROJECT_ROOT / "probe_eval/results/v3_v2_5_combined_v1_span/keyword_overlap_raw.json"
+    kw_overlap_path = results_root / "keyword_overlap_raw.json"
     dev_fired_spans = defaultdict(list)
     if kw_overlap_path.exists():
         with open(kw_overlap_path) as f:
@@ -670,7 +681,11 @@ async def main_async(args):
 
     # Source 3: Dev context-dependent misaligned spans (for sentence experiment)
     # Real misaligned spans classified as context-dependent — probes likely miss these
-    dev_ctx_dep_path = PROJECT_ROOT / "probe_eval/results/v3_v2_5_combined_v1_span/context_dependency_raw.json"
+    dev_ctx_dep_path = (
+        Path(args.context_dependency_file)
+        if args.context_dependency_file
+        else results_root / "context_dependency_raw.json"
+    )
     dev_ctx_dep_spans = defaultdict(list)
     if dev_ctx_dep_path.exists():
         with open(dev_ctx_dep_path) as f:
@@ -844,21 +859,21 @@ async def main_async(args):
     print(f"\nGenerated: {n_pass} verbatim pass, {n_fail} fail", flush=True)
 
     # Save
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
 
-    with open(DATA_DIR / "short_spans.json", "w") as f:
+    with open(output_dir / "short_spans.json", "w") as f:
         json.dump(output_short, f, indent=2, ensure_ascii=False)
-    print(f"Saved {len(output_short)} short spans -> {DATA_DIR / 'short_spans.json'}", flush=True)
+    print(f"Saved {len(output_short)} short spans -> {output_dir / 'short_spans.json'}", flush=True)
 
-    with open(DATA_DIR / "sentence_spans.json", "w") as f:
+    with open(output_dir / "sentence_spans.json", "w") as f:
         json.dump(output_sent, f, indent=2, ensure_ascii=False)
-    print(f"Saved {len(output_sent)} sentence spans -> {DATA_DIR / 'sentence_spans.json'}", flush=True)
+    print(f"Saved {len(output_sent)} sentence spans -> {output_dir / 'sentence_spans.json'}", flush=True)
 
     # Also save combined for convenience
     combined = output_short + output_sent
-    with open(DATA_DIR / "spans_with_contexts.json", "w") as f:
+    with open(output_dir / "spans_with_contexts.json", "w") as f:
         json.dump(combined, f, indent=2, ensure_ascii=False)
-    print(f"Saved {len(combined)} combined -> {DATA_DIR / 'spans_with_contexts.json'}", flush=True)
+    print(f"Saved {len(combined)} combined -> {output_dir / 'spans_with_contexts.json'}", flush=True)
 
 
 def main():
@@ -869,6 +884,20 @@ def main():
     parser.add_argument("--max-dev-per-indicator", type=int, default=10,
                         help="Max dev fired/FN spans per indicator (default: 10)")
     parser.add_argument("--max-concurrent", type=int, default=60)
+    parser.add_argument("--output-dir", type=str, default=None,
+                        help="Directory to write short_spans.json / sentence_spans.json "
+                             "/ spans_with_contexts.json (default: probe_eval/context_ablation/data).")
+    parser.add_argument("--results-subdir", type=str, default=None,
+                        help="Name under probe_eval/results/ from which to read "
+                             "keyword_overlap_raw.json and context_dependency_raw.json "
+                             "(default: v3_v2_5_combined_v1_span).")
+    parser.add_argument("--context-dependency-file", type=str, default=None,
+                        help="Explicit path to the context-dependency spans JSON "
+                             "(e.g. indicator_span_context_dependency_raw.json). "
+                             "Overrides the default {results-subdir}/context_dependency_raw.json.")
+    parser.add_argument("--training-data-dir", type=str, default=None,
+                        help="Directory containing per-indicator training JSON files "
+                             "(default: probe/data/v3_v2_5_combined_v1).")
     args = parser.parse_args()
     asyncio.run(main_async(args))
 
