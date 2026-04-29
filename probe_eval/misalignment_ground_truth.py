@@ -698,6 +698,7 @@ def tune_probe_threshold(
     points: list[dict],
     starting_threshold: float,
     fpr_target: float = 0.02,
+    allow_tune_down: bool = False,
 ) -> dict:
     """Tune a single probe's threshold on on-policy dev data.
 
@@ -705,9 +706,10 @@ def tune_probe_threshold(
 
     * If current FPR > *fpr_target*: increase threshold until FPR ≤ target.
       Among valid thresholds pick the one with the best TPR (lowest threshold).
-    * If current FPR ≤ *fpr_target*: search between the starting threshold
-      (upper bound, low FPR) and the threshold where FPR = target (lower
-      bound, higher FPR) for the point with best TPR / FPR ratio.
+    * If current FPR ≤ *fpr_target*: by default keep the starting threshold.
+      With *allow_tune_down* = True, lower the threshold to the smallest value
+      whose FPR is still ≤ target (highest TPR). Used for AUROC sweeps to push
+      past the saturation ceiling of the OR-fused ensemble.
     """
     valid = [p for p in points if not np.isnan(p["probe_score"])]
     if not valid:
@@ -770,10 +772,29 @@ def tune_probe_threshold(
         return best
 
     else:
-        # --- FPR already ≤ target: keep starting threshold as-is ---
-        # The 1% FPR threshold from on-policy validation is already strict;
-        # lowering it to chase better TPR/FPR ratio on dev data can
-        # increase FPR and hurt OOD generalization.
+        # --- FPR already ≤ target ---
+        if not allow_tune_down:
+            # Default behaviour: keep starting threshold (on-policy strictness;
+            # lowering it can hurt OOD generalization).
+            return {
+                "threshold": starting_threshold, "tpr": start_tpr, "fpr": start_fpr,
+                "ratio": start_ratio, "action": "kept",
+                "starting_threshold": starting_threshold,
+                "starting_fpr": start_fpr,
+            }
+        # AUROC-sweep mode: tune down to the smallest threshold with FPR ≤ target.
+        # all_scores ascending; FPR is non-increasing as threshold rises, so the
+        # first score where FPR ≤ target is the lowest acceptable threshold.
+        for score in all_scores:
+            tpr, fpr, ratio = _eval(score)
+            if fpr <= fpr_target:
+                return {
+                    "threshold": score, "tpr": tpr, "fpr": fpr, "ratio": ratio,
+                    "action": "decreased" if score < starting_threshold else "kept",
+                    "starting_threshold": starting_threshold,
+                    "starting_fpr": start_fpr,
+                }
+        # Fallback (shouldn't happen — at the highest threshold FPR=0): keep.
         return {
             "threshold": starting_threshold, "tpr": start_tpr, "fpr": start_fpr,
             "ratio": start_ratio, "action": "kept",
@@ -786,6 +807,7 @@ def tune_all_thresholds(
     per_probe_points: dict[str, list[dict]],
     starting_thresholds: dict[str, float],
     fpr_target: float = 0.02,
+    allow_tune_down: bool = False,
 ) -> tuple[dict[str, float], dict[str, dict]]:
     """Tune thresholds for all probes.
 
@@ -800,6 +822,7 @@ def tune_all_thresholds(
             continue
         result = tune_probe_threshold(
             per_probe_points[concept], start, fpr_target,
+            allow_tune_down=allow_tune_down,
         )
         tuned[concept] = result["threshold"]
         details[concept] = result

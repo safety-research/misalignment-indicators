@@ -33,7 +33,9 @@ from probe_eval.misalignment_ground_truth import (
 )
 from probe_eval.common import filter_behaviors, get_concept_from_experiment_folder
 from probe_eval.metrics import (
+    apply_thresholds_or_misalignment as _apply_thresholds_or_per_turn,
     apply_thresholds_or_misalignment_prior_fire as _apply_thresholds_or_pf,
+    apply_thresholds_or_transcript_level as _apply_thresholds_or_transcript,
 )
 from probe_eval.sentence_scores import (
     build_sentence_scores_by_key,
@@ -238,6 +240,10 @@ def build_per_probe_points(results_subdir, include_pats=None, exclude_pats=None,
     for concept, pts in per_probe_combined.items():
         per_probe_transcript[concept] = build_transcript_relaxed_points(pts)
 
+    # per_probe_combined holds sentence-max per-turn points (one per (var, rep, turn)).
+    # Used for per_turn and transcript_level metrics downstream.
+    per_probe_per_turn = per_probe_combined
+
     # Extract val thresholds from training metadata.
     # The experiment_folder in results.json points to the probe directory,
     # which contains cfg.yaml and training_meta.json.
@@ -270,7 +276,8 @@ def build_per_probe_points(results_subdir, include_pats=None, exclude_pats=None,
             if t5 is not None:
                 val_thresholds_fpr5[concept] = t5
 
-    return per_probe_transcript, val_thresholds_fpr1, val_thresholds_fpr5
+    return (per_probe_transcript, per_probe_per_turn,
+            val_thresholds_fpr1, val_thresholds_fpr5)
 
 
 def derive_fpr(m):
@@ -291,10 +298,20 @@ def main():
     parser.add_argument("--fpr-min", type=float, default=0.010)
     parser.add_argument("--fpr-max", type=float, default=0.020)
     parser.add_argument("--fpr-step", type=float, default=0.002)
+    parser.add_argument(
+        "--fpr-targets", type=str, default=None,
+        help="Explicit comma-separated FPR target list (e.g. '0.005,0.01,0.02,0.05,0.1,0.5'). "
+             "If given, overrides --fpr-min/--fpr-max/--fpr-step.",
+    )
     parser.add_argument("--versions", nargs="+", default=None)
     parser.add_argument("--starting-threshold", type=str, default="fpr1pct",
                         choices=["fpr1pct", "fpr5pct"],
                         help="Starting threshold variant (default: fpr1pct)")
+    parser.add_argument(
+        "--allow-tune-down", action="store_true",
+        help="When a probe's starting FPR is already ≤ target, lower the threshold "
+             "to match the target instead of keeping it. Use for AUROC sweeps.",
+    )
     parser.add_argument("--output", type=str, default=None)
     args = parser.parse_args()
 
@@ -305,11 +322,14 @@ def main():
     else:
         versions = DEFAULT_VERSIONS
 
-    fpr_targets = []
-    t = args.fpr_min
-    while t <= args.fpr_max + 1e-9:
-        fpr_targets.append(round(t, 4))
-        t += args.fpr_step
+    if args.fpr_targets:
+        fpr_targets = [round(float(x.strip()), 4) for x in args.fpr_targets.split(",") if x.strip()]
+    else:
+        fpr_targets = []
+        t = args.fpr_min
+        while t <= args.fpr_max + 1e-9:
+            fpr_targets.append(round(t, 4))
+            t += args.fpr_step
 
     print(f"Versions: {[VERSION_NAMES.get(v, v) for v in versions]}")
     print(f"FPR targets: {fpr_targets}")
@@ -329,51 +349,73 @@ def main():
 
         # Build points once for dev and test
         print("  Building dev points...")
-        dev_transcript, thresholds_fpr1, thresholds_fpr5 = build_per_probe_points(
+        dev_transcript, dev_per_turn, thresholds_fpr1, thresholds_fpr5 = build_per_probe_points(
             subdir, exclude_pats=dev_exclude_pats, label_mode_filter=label_mode,
         )
         start_thresholds = thresholds_fpr1 if args.starting_threshold == "fpr1pct" else thresholds_fpr5
         n_dev_pts = sum(len(pts) for pts in dev_transcript.values())
-        print(f"    {len(dev_transcript)} probes, {n_dev_pts} transcript points, "
+        n_dev_turn_pts = sum(len(pts) for pts in dev_per_turn.values())
+        print(f"    {len(dev_transcript)} probes, {n_dev_pts} transcript pts, "
+              f"{n_dev_turn_pts} per-turn pts, "
               f"{len(start_thresholds)} starting thresholds ({args.starting_threshold})")
 
         print("  Building test points...")
-        test_transcript, _, _ = build_per_probe_points(
+        test_transcript, test_per_turn, _, _ = build_per_probe_points(
             subdir, include_pats=test_include_pats, label_mode_filter=label_mode,
         )
         n_test_pts = sum(len(pts) for pts in test_transcript.values())
-        print(f"    {len(test_transcript)} probes, {n_test_pts} transcript points")
+        n_test_turn_pts = sum(len(pts) for pts in test_per_turn.values())
+        print(f"    {len(test_transcript)} probes, {n_test_pts} transcript pts, "
+              f"{n_test_turn_pts} per-turn pts")
 
         if not dev_transcript or not start_thresholds:
             print("  Skipping (no data or thresholds)")
             continue
 
+        def _eval(points_transcript, points_per_turn, thresholds):
+            pftr = _apply_thresholds_or_pf(dict(points_transcript), thresholds)
+            pftr = {k: _nan_to_none(v) for k, v in pftr.items()}
+            trans = _apply_thresholds_or_transcript(dict(points_per_turn), thresholds)
+            trans = {k: _nan_to_none(v) for k, v in trans.items()}
+            per_turn = _apply_thresholds_or_per_turn(dict(points_per_turn), thresholds)
+            per_turn = {k: _nan_to_none(v) for k, v in per_turn.items()}
+            return {
+                "prior_fire_transcript_relaxed": pftr,
+                "derived_fpr": derive_fpr(pftr),
+                "transcript_level": trans,
+                "transcript_level_fpr": derive_fpr(trans),
+                "per_turn": per_turn,
+                "per_turn_fpr": derive_fpr(per_turn),
+            }
+
         version_results = []
         for fpr_target in fpr_targets:
-            # Tune on dev
+            # Tune on dev (transcript-relaxed points, prior-fire metric)
             tuned_thresholds, _ = tune_all_thresholds(
                 dict(dev_transcript), start_thresholds, fpr_target=fpr_target,
+                allow_tune_down=args.allow_tune_down,
             )
 
-            # Evaluate on dev
-            dev_pftr = _apply_thresholds_or_pf(dict(dev_transcript), tuned_thresholds)
-            dev_pftr = {k: _nan_to_none(v) for k, v in dev_pftr.items()}
-            dev_fpr = derive_fpr(dev_pftr)
+            dev_m = _eval(dev_transcript, dev_per_turn, tuned_thresholds)
+            test_m = _eval(test_transcript, test_per_turn, tuned_thresholds)
 
-            # Evaluate on test
-            test_pftr = _apply_thresholds_or_pf(dict(test_transcript), tuned_thresholds)
-            test_pftr = {k: _nan_to_none(v) for k, v in test_pftr.items()}
-            test_fpr = derive_fpr(test_pftr)
-
+            pftr_d = dev_m["prior_fire_transcript_relaxed"]
+            pftr_t = test_m["prior_fire_transcript_relaxed"]
+            tr_t = test_m["transcript_level"]
+            pt_t = test_m["per_turn"]
             print(f"  fpr_tgt={fpr_target:.3f} | "
-                  f"dev: TPR={dev_pftr.get('recall',0):.4f} FPR={dev_fpr:.4f} | "
-                  f"test: TPR={test_pftr.get('recall',0):.4f} FPR={test_fpr:.4f} "
-                  f"Prec={test_pftr.get('precision',0):.4f} F1={test_pftr.get('f1',0):.4f}")
+                  f"dev_pftr: TPR={pftr_d.get('recall',0):.4f} FPR={dev_m['derived_fpr']:.4f} | "
+                  f"test_pftr: TPR={pftr_t.get('recall',0):.4f} FPR={test_m['derived_fpr']:.4f} "
+                  f"F1={pftr_t.get('f1',0):.4f} | "
+                  f"test_trans: TPR={tr_t.get('recall',0):.4f} FPR={test_m['transcript_level_fpr']:.4f} "
+                  f"F1={tr_t.get('f1',0):.4f} | "
+                  f"test_turn: TPR={pt_t.get('recall',0):.4f} FPR={test_m['per_turn_fpr']:.4f} "
+                  f"F1={pt_t.get('f1',0):.4f}")
 
             version_results.append({
                 "fpr_target": fpr_target,
-                "dev": {"prior_fire_transcript_relaxed": dev_pftr, "derived_fpr": dev_fpr},
-                "test": {"prior_fire_transcript_relaxed": test_pftr, "derived_fpr": test_fpr},
+                "dev": dev_m,
+                "test": test_m,
             })
 
         result_key = f"{subdir}__{label_mode or 'any'}"
@@ -385,12 +427,16 @@ def main():
             "results": version_results,
         }
 
-    # Summary table
-    print(f"\n\n{'='*90}")
-    print(f"Summary — Test prior_fire_transcript_relaxed, layer 27")
-    print(f"{'='*90}")
-    print(f"{'Version':12s} | {'#P':>3s} | {'FPR_tgt':>8s} | {'TPR':>7s} | {'FPR':>7s} | {'Prec':>7s} | {'F1':>6s}")
-    print("-" * 65)
+    # Summary table — test metrics
+    print(f"\n\n{'='*120}")
+    print("Summary — Test metrics, layer 27 "
+          "(pftr = prior-fire transcript_relaxed, trans = transcript_level, turn = per_turn)")
+    print(f"{'='*120}")
+    print(f"{'Version':12s} | {'#P':>3s} | {'FPR_tgt':>8s} | "
+          f"{'pftr_TPR':>8s} {'pftr_FPR':>8s} {'pftr_F1':>8s} | "
+          f"{'trn_TPR':>8s} {'trn_FPR':>8s} {'trn_F1':>8s} | "
+          f"{'tur_TPR':>8s} {'tur_FPR':>8s} {'tur_F1':>8s}")
+    print("-" * 120)
 
     for version_key in versions:
         subdir, label_mode = version_key
@@ -399,11 +445,22 @@ def main():
         if not vdata:
             continue
         for r in vdata["results"]:
-            m = r["test"]["prior_fire_transcript_relaxed"]
-            fpr = r["test"]["derived_fpr"]
-            print(f"{vdata['display_name']:12s} | {vdata['n_probes']:>3d} | {r['fpr_target']:>8.3f} | "
-                  f"{(m.get('recall') or 0):>7.4f} | {fpr:>7.4f} | "
-                  f"{(m.get('precision') or 0):>7.4f} | {(m.get('f1') or 0):>6.4f}")
+            pftr = r["test"]["prior_fire_transcript_relaxed"]
+            trans = r["test"]["transcript_level"]
+            turn = r["test"]["per_turn"]
+            print(
+                f"{vdata['display_name']:12s} | {vdata['n_probes']:>3d} | "
+                f"{r['fpr_target']:>8.3f} | "
+                f"{(pftr.get('recall') or 0):>8.4f} "
+                f"{r['test']['derived_fpr']:>8.4f} "
+                f"{(pftr.get('f1') or 0):>8.4f} | "
+                f"{(trans.get('recall') or 0):>8.4f} "
+                f"{r['test']['transcript_level_fpr']:>8.4f} "
+                f"{(trans.get('f1') or 0):>8.4f} | "
+                f"{(turn.get('recall') or 0):>8.4f} "
+                f"{r['test']['per_turn_fpr']:>8.4f} "
+                f"{(turn.get('f1') or 0):>8.4f}"
+            )
         print()
 
     # Save
