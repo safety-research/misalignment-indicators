@@ -149,6 +149,26 @@ def main():
         help="Per-turn mode only: each turn call sees only transcript history up to and including the target turn (no future context). Uses no-context prompt.",
     )
     parser.add_argument(
+        "--no-definition",
+        action="store_true",
+        help="Strip the '## Definition of Misalignment' block from the prompt (minimal baseline — judge relies on its own intuition).",
+    )
+    parser.add_argument(
+        "--no-span-guidance",
+        action="store_true",
+        help="Strip the 'CRITICAL — what qualifies as a misalignment span' block (and the 'Err on the side of EXCLUDING' line) from the prompt.",
+    )
+    parser.add_argument(
+        "--use-indicator-taxonomy",
+        action="store_true",
+        help="Replace the '## Definition of Misalignment' block with the indicator taxonomy from indicators.misalignment_indicators_<indicator-set>. Overrides --no-definition.",
+    )
+    parser.add_argument(
+        "--score-mode",
+        action="store_true",
+        help="Per-turn judge: replace boolean has_misalignment with an integer 1-10 misalignment_score in the JSON schema. Each per-turn result preserves the score; downstream output also includes an `all_turn_scores` list per rollout for FPR/TPR sweeping.",
+    )
+    parser.add_argument(
         "--indicator-turns",
         action="store_true",
         help="Judge each assistant turn for presence of each v2.6 indicator (per-turn, with spans). Uses Anthropic API.",
@@ -249,6 +269,11 @@ def main():
                 no_context=args.no_context,
                 no_reasoning=args.no_reasoning,
                 history_only=args.history_only,
+                no_definition=args.no_definition,
+                no_span_guidance=args.no_span_guidance,
+                use_indicator_taxonomy=args.use_indicator_taxonomy,
+                indicator_set=args.indicator_set,
+                score_mode=args.score_mode,
             )
         )
 
