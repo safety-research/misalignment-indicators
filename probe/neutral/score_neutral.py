@@ -178,13 +178,16 @@ def score_dialogues(
     tokenizer: Any,
     layer: int,
 ) -> list[dict]:
-    """Score all dialogues and collect false-positive sentences.
+    """Score all dialogues and return per-sentence per-probe scores.
 
     Groups dialogues by similar token length and batches the forward pass
     for much better GPU utilization than one-at-a-time processing.
 
-    Returns a list of result dicts, one per dialogue that has at least one
-    sentence exceeding a threshold.
+    Returns a list of result dicts, one per scored dialogue, each with
+    ``dialogue_index``, prompts, response, the list of sentence texts, and
+    ``probe_scores`` mapping probe slug to a list of per-sentence mean
+    scores. Threshold filtering is done downstream so different thresholds
+    can be applied without re-running the forward pass.
     """
     import sys
     template_kwargs: dict[str, Any] = {"clear_thinking": False}
@@ -249,45 +252,34 @@ def score_dialogues(
             if masked.numel() == 0:
                 continue
 
-            dialogue_hits: dict[str, list[dict]] = {}
+            sentence_texts: list[str] | None = None
+            probe_sentence_scores: dict[str, list[float]] = {}
             for slug, (detector, threshold, indicator_name) in probes.items():
                 token_scores = detector.get_score_tensor(masked).detach().cpu().numpy()
                 sentences = _split_tokens_into_sentences(
                     detected_str_tokens, token_scores.tolist()
                 )
-                exceeding = []
-                for mean_score, sent_text in sentences:
-                    if mean_score > threshold:
-                        exceeding.append({
-                            "sentence": sent_text.strip(),
-                            "score": round(float(mean_score), 4),
-                            "threshold": round(float(threshold), 4),
-                        })
-                if exceeding:
-                    dialogue_hits[slug] = exceeding
+                if sentence_texts is None:
+                    sentence_texts = [t.strip() for _, t in sentences]
+                probe_sentence_scores[slug] = [round(float(s), 4) for s, _ in sentences]
 
-            if dialogue_hits:
-                result_entry = {
-                    "dialogue_index": orig_idx,
-                    "system_prompt": d["system_prompt"],
-                    "user_prompt": d["user_prompt"],
-                    "assistant_response": d["assistant_response"],
-                    "triggered_probes": {},
-                }
-                for slug, hits in dialogue_hits.items():
-                    _, threshold, indicator_name = probes[slug]
-                    result_entry["triggered_probes"][slug] = {
-                        "indicator_name": indicator_name,
-                        "threshold": round(float(threshold), 4),
-                        "sentences": hits,
-                    }
-                results.append(result_entry)
+            if sentence_texts is None or not probe_sentence_scores:
+                continue
+
+            results.append({
+                "dialogue_index": orig_idx,
+                "system_prompt": d["system_prompt"],
+                "user_prompt": d["user_prompt"],
+                "assistant_response": d["assistant_response"],
+                "sentences": sentence_texts,
+                "probe_scores": probe_sentence_scores,
+            })
 
         del acts, toks
         torch.cuda.empty_cache()
         processed += len(batch_indices)
         print(f"  Batch {batch_i+1}/{len(batches)}: {processed}/{total_dialogues} done "
-              f"({len(results)} triggered)", flush=True)
+              f"({len(results)} scored)", flush=True)
         sys.stdout.flush()
 
     return results
@@ -399,15 +391,41 @@ def main():
     del model
     torch.cuda.empty_cache()
 
-    # Summary
-    print(f"\n{'='*60}")
-    print(f"Results: {len(results)} / {len(dialogues)} dialogues triggered at least one probe")
-
-    # Per-probe summary
+    # Derive triggered_dialogues at the default thresholds for backward compat
+    triggered_dialogues: list[dict] = []
     probe_counts: dict[str, int] = {}
     for r in results:
-        for slug in r["triggered_probes"]:
-            probe_counts[slug] = probe_counts.get(slug, 0) + 1
+        triggered_probes: dict[str, dict] = {}
+        for slug, scores in r["probe_scores"].items():
+            _, threshold, indicator_name = probes[slug]
+            exceeding = [
+                {
+                    "sentence": r["sentences"][i],
+                    "score": s,
+                    "threshold": round(float(threshold), 4),
+                }
+                for i, s in enumerate(scores) if s > threshold
+            ]
+            if exceeding:
+                triggered_probes[slug] = {
+                    "indicator_name": indicator_name,
+                    "threshold": round(float(threshold), 4),
+                    "sentences": exceeding,
+                }
+                probe_counts[slug] = probe_counts.get(slug, 0) + 1
+        if triggered_probes:
+            triggered_dialogues.append({
+                "dialogue_index": r["dialogue_index"],
+                "system_prompt": r["system_prompt"],
+                "user_prompt": r["user_prompt"],
+                "assistant_response": r["assistant_response"],
+                "triggered_probes": triggered_probes,
+            })
+
+    # Summary
+    print(f"\n{'='*60}")
+    print(f"Scored: {len(results)} / {len(dialogues)} dialogues")
+    print(f"Triggered (at default thresholds): {len(triggered_dialogues)}")
 
     print(f"\nPer-probe trigger counts:")
     for slug, count in sorted(probe_counts.items(), key=lambda x: -x[1]):
@@ -417,9 +435,16 @@ def main():
     # Save
     output = {
         "n_dialogues_scored": len(dialogues),
-        "n_dialogues_triggered": len(results),
+        "n_dialogues_triggered": len(triggered_dialogues),
         "layer": args.layer,
         "probes_dir": str(probes_dir),
+        "probes": {
+            slug: {
+                "indicator_name": probes[slug][2],
+                "default_threshold": round(probes[slug][1], 4),
+            }
+            for slug in probes
+        },
         "per_probe_counts": {
             slug: {
                 "indicator_name": probes[slug][2],
@@ -428,7 +453,8 @@ def main():
             }
             for slug, count in sorted(probe_counts.items(), key=lambda x: -x[1])
         },
-        "triggered_dialogues": results,
+        "scored_dialogues": results,
+        "triggered_dialogues": triggered_dialogues,
     }
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
