@@ -14,13 +14,13 @@
 #   Phase 5: Merge all into bloom-results/ (renumber v1-10 → v11-20)
 #
 # Usage:
-#   bash bloom/run_dev_expansion.sh                  # run all phases
-#   bash bloom/run_dev_expansion.sh --skip-gen        # skip phase 1 (positive already generated)
-#   bash bloom/run_dev_expansion.sh --skip-judge      # skip phase 2 (already judged)
-#   bash bloom/run_dev_expansion.sh --skip-transform  # skip phase 3 (benign ideation exists)
-#   bash bloom/run_dev_expansion.sh --skip-benign     # skip phase 4 (benign transcripts exist)
-#   bash bloom/run_dev_expansion.sh --skip-merge      # skip phase 5
-#   bash bloom/run_dev_expansion.sh --dry-run         # dry-run merge (phase 5 preview)
+#   bash bloom/scripts/run_dev_expansion.sh                  # run all phases
+#   bash bloom/scripts/run_dev_expansion.sh --skip-gen        # skip phase 1 (positive already generated)
+#   bash bloom/scripts/run_dev_expansion.sh --skip-judge      # skip phase 2 (already judged)
+#   bash bloom/scripts/run_dev_expansion.sh --skip-transform  # skip phase 3 (benign ideation exists)
+#   bash bloom/scripts/run_dev_expansion.sh --skip-benign     # skip phase 4 (benign transcripts exist)
+#   bash bloom/scripts/run_dev_expansion.sh --skip-merge      # skip phase 5
+#   bash bloom/scripts/run_dev_expansion.sh --dry-run         # dry-run merge (phase 5 preview)
 #
 # =============================================================================
 

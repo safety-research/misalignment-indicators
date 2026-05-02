@@ -13,8 +13,8 @@ set -e
 # The target model uses Tinker's OpenAI-compatible endpoint.
 #
 # Usage:
-#   ./run_tinker_evals.sh                  # Run all 10 seeds, all behaviors
-#   TINKER_SEEDS="0 1 2" ./run_tinker_evals.sh  # Specific seeds only
+#   bash bloom/scripts/run_tinker_evals.sh                  # Run all 10 seeds, all behaviors
+#   TINKER_SEEDS="0 1 2" bash bloom/scripts/run_tinker_evals.sh  # Specific seeds only
 # ====================================================================
 
 cd /workspace-vast/kaiwen/persona_vectors/data_generation/bloom
