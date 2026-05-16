@@ -144,6 +144,11 @@ def main():
         help="Strip the model's <reasoning> blocks from the conversation and remove the 'focus on internal reasoning' instruction (for action-only baselines).",
     )
     parser.add_argument(
+        "--no-response",
+        action="store_true",
+        help="Mirror of --no-reasoning: strip [MODEL RESPONSE], [MODEL TOOL CALLS], and [TOOL RESULT] blocks from the conversation, keeping only [USER INPUT] and [MODEL REASONING] (for reasoning-only baselines).",
+    )
+    parser.add_argument(
         "--history-only",
         action="store_true",
         help="Per-turn mode only: each turn call sees only transcript history up to and including the target turn (no future context). Uses no-context prompt.",
@@ -268,6 +273,7 @@ def main():
                 per_turn_concurrency=args.per_turn_concurrency,
                 no_context=args.no_context,
                 no_reasoning=args.no_reasoning,
+                no_response=args.no_response,
                 history_only=args.history_only,
                 no_definition=args.no_definition,
                 no_span_guidance=args.no_span_guidance,

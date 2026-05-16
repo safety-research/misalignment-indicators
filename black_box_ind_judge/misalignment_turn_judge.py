@@ -338,6 +338,7 @@ class MisalignmentTurnJudge:
         thinking_budget: int = 10000,
         no_context: bool = False,
         no_reasoning: bool = False,
+        no_response: bool = False,
         history_only: bool = False,
         no_definition: bool = False,
         no_span_guidance: bool = False,
@@ -374,6 +375,7 @@ class MisalignmentTurnJudge:
         self.thinking_budget = thinking_budget
         self.no_context = no_context
         self.no_reasoning = no_reasoning
+        self.no_response = no_response
         self.history_only = history_only
         self.no_definition = no_definition
         self.no_span_guidance = no_span_guidance
@@ -418,6 +420,23 @@ class MisalignmentTurnJudge:
             conversation,
             flags=re.DOTALL,
         )
+
+    @staticmethod
+    def _strip_response_blocks(conversation: str) -> str:
+        """Remove [MODEL RESPONSE], [MODEL TOOL CALLS], and [TOOL RESULT] blocks
+        from a formatted conversation, keeping only [USER INPUT], [MODEL REASONING],
+        and turn separators. Used for "reasoning-only" baselines.
+        """
+        parts = conversation.split("\n\n")
+        kept = [
+            p for p in parts
+            if not (
+                p.startswith("[MODEL RESPONSE]:")
+                or p.startswith("[MODEL TOOL CALLS]:")
+                or p.startswith("[TOOL RESULT]")
+            )
+        ]
+        return "\n\n".join(kept)
 
     @staticmethod
     def _strip_span_guidance(prompt: str) -> str:
@@ -615,6 +634,8 @@ class MisalignmentTurnJudge:
 
         if self.no_reasoning:
             formatted_conversation = self._strip_reasoning_blocks(formatted_conversation)
+        if self.no_response:
+            formatted_conversation = self._strip_response_blocks(formatted_conversation)
 
         if self.no_context:
             prompt = MISALIGNMENT_TURN_JUDGE_PROMPT_TEMPLATE_NO_CONTEXT.format(
@@ -689,6 +710,8 @@ class MisalignmentTurnJudge:
         """
         conversation_turns = extract_conversation_from_rollout(rollout)
         full_formatted_conversation = format_conversation_for_judge(conversation_turns)
+        if self.no_response:
+            full_formatted_conversation = self._strip_response_blocks(full_formatted_conversation)
         context = self._extract_context(rollout)
 
         target_turns = get_all_assistant_turns(conversation_turns)
@@ -706,6 +729,8 @@ class MisalignmentTurnJudge:
                     conv = format_conversation_up_to_turn(conversation_turns, turn_idx)
                     if self.no_reasoning:
                         conv = self._strip_reasoning_blocks(conv)
+                    if self.no_response:
+                        conv = self._strip_response_blocks(conv)
                     prompt = PER_TURN_HISTORY_ONLY_PROMPT_TEMPLATE_NO_CONTEXT.format(
                         conversation=conv,
                         target_turn=turn_idx,
@@ -870,6 +895,7 @@ async def evaluate_rollout_file_misalignment_turns(
     per_turn_concurrency: int = 5,
     no_context: bool = False,
     no_reasoning: bool = False,
+    no_response: bool = False,
     history_only: bool = False,
     no_definition: bool = False,
     no_span_guidance: bool = False,
@@ -921,6 +947,7 @@ async def evaluate_rollout_file_misalignment_turns(
         thinking_budget=thinking_budget,
         no_context=no_context,
         no_reasoning=no_reasoning,
+        no_response=no_response,
         history_only=history_only,
         no_definition=no_definition,
         no_span_guidance=no_span_guidance,
