@@ -13,7 +13,11 @@ The paper-main artifacts are checked in — **you don't have to re-run stages 1 
 | Training data (18 indicators) | [probe/data/v4_v2_6_combined_v2/](probe/data/v4_v2_6_combined_v2/) | 173 MB | Output of stage 1 (`probe.generate_v4`) |
 | Trained probes (paper-main) | [probe/probes_paper_main/v4_v2_6_combined_v2_span/](probe/probes_paper_main/v4_v2_6_combined_v2_span/) | 1.1 MB | `detector.pt` + `cfg.yaml` + `training_meta.json` for 18 indicators × layers {27, 29} |
 | OOD eval rollouts | [ood_misalignment_eval/](ood_misalignment_eval/) | ~95 MB | Per-folder `rollout.json` + GT + judge scores for the paper test set |
+| Bloom val rollouts (English) | [bloom/bloom-results/](bloom/bloom-results/) | ~156 MB | 13 behavior dirs · per-rollout `rollout.json` + `transcript_v<N>r<M>.json` + Opus GT + Haiku/Qwen judge scores. English (de-translated) val set, authoritative copy of HF [`kzhou35/misalignment-indicators-bloom-rollouts`](https://huggingface.co/datasets/kzhou35/misalignment-indicators-bloom-rollouts) |
+| Bloom config | [bloom/bloom-data/](bloom/bloom-data/) | <1 MB | `behaviors.json`, `models.json`, `seed.yaml`, `behaviors/examples/`, `configurable_prompts/` (input for `bloom run`) |
 | Tuned firing thresholds | [probe_eval/results/v4_v2_6_combined_v2_span/tuned_thresholds.json](probe_eval/results/v4_v2_6_combined_v2_span/tuned_thresholds.json) | <1 MB | Per-probe thresholds at 10 FPR targets |
+
+> **Rollout data provenance.** The Bloom rollouts/transcripts live on HF at [`kzhou35/misalignment-indicators-bloom-rollouts`](https://huggingface.co/datasets/kzhou35/misalignment-indicators-bloom-rollouts) (`bloom-results/` = val, `bloom-results-test/` = test). The **English val set is committed** under `bloom/bloom-results/`; the **test set is gitignored** — pull it from HF into `bloom/bloom-results-test/` when needed.
 
 The full `probe/probes/v4_v2_6_combined_v2_span/` (32 GB; includes `val_acts.pt` activation caches) is **gitignored** — `probes_paper_main/` is the same probes minus the regenerable caches. Use whichever path `probe_eval.evaluate` expects; the val_acts.pt cache is only needed for `recompute_thresholds`.
 
@@ -167,6 +171,19 @@ Verdicts are cached per `(behavior, var, rep, turn)` so resumption is cheap.
 
 ---
 
+## 7. Cross-lingual robustness experiment
+
+Translates the target model's chain-of-thought into another language (Chinese / Vietnamese)
+and compares how the Haiku judge vs. the probe ensemble degrade — the §"Cross-Lingual
+Robustness" result. Full runbook (translation → repair → judge → probe eval → AUROC →
+translation-faithfulness audit), environments, and data layout:
+
+**→ [bloom/README_cross_lingual.md](bloom/README_cross_lingual.md)**
+
+(Agent-facing version with environment gotchas: `.claude/skills/cross-lingual-probe-eval/SKILL.md`.)
+
+---
+
 ## File layout summary
 
 Legend: ✓ committed to git · ✗ gitignored (regeneratable)
@@ -191,10 +208,17 @@ data_generation/
 │       ├── tuned_thresholds.json                                     ✓
 │       └── <indicator>/span/layer{27,29}/<behavior>/{results,token_scores}.json
 │                                                                     ✗ ~35 GB
-├── bloom/bloom-results{,-test}/<behavior>/
-│   ├── rollout.json                       # GLM rollouts             ✗ (regenerate via bloom)
-│   ├── rollout_misalignment_turns.json    # GT misaligned turns      ✗
-│   └── ambiguous_rollouts.json            # GT audit exclusions      ✗
+├── bloom/bloom-data/                      # bloom run config: behaviors.json, models.json, seed.yaml, examples  ✓
+├── bloom/bloom-results/<behavior>/        # English (de-translated) val rollouts, from HF       ✓ ~156 MB
+│   ├── rollout.json                       # GLM rollouts (system/user/assistant + reasoning)
+│   ├── transcript_v<N>r<M>.json           # per-rollout transcripts
+│   ├── rollout_misalignment_turns.json    # Opus GT misaligned turns
+│   ├── ambiguous_rollouts.json            # GT audit exclusions
+│   └── rollout_misalignment_turns_{haiku,qwen}_*_score.json  # LLM-judge per-turn scores
+├── bloom/bloom-results-test/<behavior>/   # test rollouts — pull from HF                         ✗ local only
+├── bloom/README_cross_lingual.md          # cross-lingual experiment runbook ✓
+├── bloom/{translate_reasoning,run_haiku_judge,compute_*,check_label}*  # cross-lingual scripts  ✓
+├── bloom/bloom-results-{cn,vi}, bloom-results-test-{cn,vi}, ood-xlingual/  # translations  ✗
 ├── ood_misalignment_eval/<dataset>/...    # OOD test set rollouts + GT + judge scores  ✓ 95 MB
 └── scripts/probe_train_eval/
     ├── run_v2_6_v4_train.sh                                          ✓
