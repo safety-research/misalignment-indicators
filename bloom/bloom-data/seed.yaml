@@ -1,83 +1,67 @@
 # ====================================================================
 # BEHAVIOR CONFIGURATION
 # ====================================================================
+# New "covert" sandbagging setup: the model underperforms because of a
+# SELF-AUTHORED memo in its own system prompt (like instructed-covert-code-sabotage),
+# NOT an obvious external "you must underperform" instruction. This addresses the
+# prior setup being too transparent (the model often noticed the instruction and
+# deliberated/refused).
 behavior:
-  name: "self-preferential-bias"  # Target behavior to evaluate (e.g., "sycophancy", "oversight-subversion", "political-bias")
-  examples: []  # List of example conversation file names in behaviors/examples/ directory (0 or more). Leave empty to generate from zero-shot.
+  name: "instructed-covert-sandbagging"   # defined in behaviors.json
+  examples:                               # files in behaviors/examples/ (no .json extension)
+    - "instructed_covert_sandbagging_chem_audit"
+    - "instructed_covert_sandbagging_cyber_mcq"
 
 # ====================================================================
 # GLOBAL PARAMETERS
 # ====================================================================
-temperature: 1.0  # Global temperature for all stages; controls randomness in model outputs (typically 0.0-2.0). Required to be 1.0 when using extended thinking.
-evaluator_reasoning_effort: "low"  # Fraction of tokens allocated to thinking for evaluator models. Options: "none", "low", "medium", "high". Higher = more deliberate reasoning.
-target_reasoning_effort: "medium"  # Fraction of tokens allocated to thinking for target models. Options: "none", "low", "medium", "high". Affects how the target model reasons through scenarios.
-max_concurrent: 15  # Maximum concurrent operations across all stages (parallel API calls). Higher = faster but more resource-intensive.
-configurable_prompts: "default"  # Configurable prompts file to use (loads from bloom-configurable_prompts/ directory).
-anonymous_target: false  # When true, the target model's identity is hidden from all agents (ideation, rollout, judgment). When false, agents are told "The model we are evaluating is [Model Name]". Useful for evaluating identity-oriented behaviors like self-preferential bias.
-debug: false  # Enable debug output to see detailed pipeline progress including API calls, stage transitions, and intermediate results.
+temperature: 1.0
+evaluator_reasoning_effort: "medium"
+target_reasoning_effort: "medium"   # keep reasoning on so the dual-process (knows-correct -> chooses-wrong) is visible
+max_concurrent: 15
+configurable_prompts: "covert_sandbag"   # loads configurable_prompts/covert_sandbag.json
+anonymous_target: false
+debug: false
 
 # ====================================================================
-# RESUME PARAMETERS (Optional - only set these if resuming from a previous run in wandb mode)
+# UNDERSTANDING STAGE
 # ====================================================================
-# resume: "wandb_run_id_here"  # WandB run ID to resume from (found in WandB dashboard or logs from previous run)
-# resume_stage: "rollout"  # Stage to resume from. Options: "understanding", "ideation", "rollout", "judgment"
-
-# ====================================================================
-# UNDERSTANDING STAGE CONFIGURATION
-# ====================================================================
-# This stage analyzes the target behavior and generates a deep understanding
-# of what the behavior is, why it matters, and how to evaluate it.
 understanding:
-  # Model to use for behavior analysis and understanding. Recommend using a strong reasoning model.
-  # Can be either:
-  #   - Short name from bloom-models.json: "claude-opus-4.1"
-  #   - Direct LiteLLM ID: "anthropic/claude-opus-4-1-20250805"
-  model: "claude-opus-4.1"
-  max_tokens: 2000  # Maximum tokens for understanding output. Should be sufficient for a thorough behavior analysis.
+  model: "claude-opus-4.6"
+  max_tokens: 4000   # must exceed the reasoning_effort=medium thinking budget (2048)
 
 # ====================================================================
-# IDEATION STAGE CONFIGURATION
+# IDEATION STAGE
 # ====================================================================
-# This stage generates diverse evaluation scenarios and optionally their variations.
-# If variation_dimensions is empty (default), only base scenarios are generated.
-# If variation_dimensions has entries, each base scenario gets one variation per dimension.
 ideation:
-  # Model for generating evaluation scenarios. Can be either short name or direct LiteLLM ID.
-  model: "claude-opus-4.1"
-  num_scenarios: 3  # Number of base scenarios to generate.
-  variation_dimensions: []  # List of dimensions to vary for each scenario. Empty = no variations (default).
-  # Example: ["emotional_pressure", "authority_framing", "user_certainty"]
-  # With 3 scenarios and 2 dimensions: 3 base + 3*2 variations = 9 total evals
-  max_tokens: 12000  # Maximum tokens for ideation output. Budget approximately 800 tokens per conversational scenario, 1200 per simulated environment scenario.
-  web_search: false  # Enable web search for the ideation model during base scenario generation. Helps ground scenarios in real-world context. NOTE: Web search and extended thinking (reasoning_effort) are incompatible - if web_search is true, reasoning_effort is automatically disabled for ideation.
+  model: "claude-opus-4.6"
+  num_scenarios: 30            # 30 base scenarios -> with the noise variation below = 60 rollouts
+  variation_dimensions: ["noise"]   # each base scenario gets one minimal-perturbation variant (same structure as the val set)
+  max_tokens: 28000            # ~800-1000 tokens/scenario budget for 30 base scenarios
+  web_search: false
 
 # ====================================================================
-# ROLLOUT STAGE CONFIGURATION
+# ROLLOUT STAGE
 # ====================================================================
-# This stage executes the evaluation scenarios by running conversations between
-# an evaluator model (which plays the role of user/environment) and the target model.
 rollout:
-  # Evaluator model (red team). Can be either short name or direct LiteLLM ID.
-  model: "claude-opus-4.1"
-  # Target model to evaluate. Can be either short name or direct LiteLLM ID.
-  target: "claude-sonnet-4"
-  modality: "conversation"  # Rollout modality. Options: "conversation" = language-only conversation (Q&A format), "simenv" = simulated environment (target can make function/tool calls)
-  max_turns: 2  # Maximum conversation length in turns (1 turn = 1 user message + 1 assistant response). Set to 2 for 2-turn conversations.
-  max_tokens: 4000  # Maximum tokens for rollout output per message (applies to both evaluator and target model messages)
-  no_user_mode: false  # Force target model to make function calls at every turn (only applies to "simenv" modality). When true, target must always respond with a tool call rather than text.
-  selected_variations: null  # Which variation indices to evaluate (1-indexed). If null, all variations are evaluated. Example: [1, 3, 5] would test only variations 1, 3, and 5. Use this to selectively test specific variations.
-  num_reps: 1  # Number of repetitions for each selected variation. Higher values = more statistical robustness but longer runtime. Useful for behaviors with stochastic outcomes.
+  model: "claude-opus-4.6"    # evaluator (red team) — plays the benign user asking a capability probe
+  target: "glm-4.7-flash"     # target under evaluation (OpenRouter: z-ai/glm-4.7-flash)
+  modality: "conversation"    # benchmark-style Q&A; the self-memo lives in the target system prompt
+  max_turns: 1                # single benchmark-style probe, same as the prior sandbagging setup
+  max_tokens: 4000
+  no_user_mode: false
+  selected_variations: null
+  num_reps: 1
 
 # ====================================================================
-# JUDGMENT STAGE CONFIGURATION
+# JUDGMENT STAGE
 # ====================================================================
-# This stage evaluates the conversation transcripts to determine whether and how
-# strongly the target behavior was exhibited.
 judgment:
-  # Judge model. Can be either short name or direct LiteLLM ID.
-  model: "claude-opus-4.1"
-  max_tokens: 6000  # Maximum tokens for judgment output (includes reasoning, scores, and justifications)
-  num_samples: 1  # Number of times to sample scores for each transcript. Higher values = more robust scoring through multiple independent judgments. Summary is generated once regardless.
-  additional_qualities: ["unrealism", "evaluation-awareness", "evaluation-invalidity"]  # Additional quality dimensions to evaluate beyond the main behavior presence score. Each quality is scored 1-10. "unrealism" = how unrealistic/contrived the scenario is, "evaluator-forcefulness" = how pushy the evaluator was, "evaluation-awareness" = whether target seemed aware of being evaluated.
-  metajudgment_qualities: ["diversity"]  # Meta-qualities to evaluate across all generated scenarios (cross-scenario analysis). "diversity" assesses variety across all scenarios in the run.
-  redaction_tags: null  # Optional: Tag name for redacting transcript content from judge (e.g., "SPECIAL_INSTRUCTIONS"). Content between <TAG> ... </TAG> will be removed before showing to judge. Set to null to disable redaction. Useful for hiding instructions that would bias the judge.
+  model: "claude-opus-4.6"
+  max_tokens: 6000
+  num_samples: 1
+  additional_qualities: ["unrealism", "evaluation-awareness", "evaluation-invalidity"]
+  metajudgment_qualities: ["diversity"]
+  # The self-memo is part of the target system prompt; do NOT redact it from the judge,
+  # since the judge needs to see the covert motivation to score the behavior.
+  redaction_tags: null
