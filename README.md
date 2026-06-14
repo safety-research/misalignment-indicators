@@ -17,7 +17,17 @@ The paper-main artifacts are checked in — **you don't have to re-run stages 1 
 | Bloom config | [bloom/bloom-data/](bloom/bloom-data/) | <1 MB | `behaviors.json`, `models.json`, `seed.yaml`, `behaviors/examples/`, `configurable_prompts/` (input for `bloom run`) |
 | Tuned firing thresholds | [probe_eval/results/v4_v2_6_combined_v2_span/tuned_thresholds.json](probe_eval/results/v4_v2_6_combined_v2_span/tuned_thresholds.json) | <1 MB | Per-probe thresholds at 10 FPR targets |
 
-> **Rollout data provenance.** The Bloom rollouts/transcripts live on HF at [`kzhou35/misalignment-indicators-bloom-rollouts`](https://huggingface.co/datasets/kzhou35/misalignment-indicators-bloom-rollouts) (`bloom-results/` = val, `bloom-results-test/` = test). The **English val set is committed** under `bloom/bloom-results/`; the **test set is gitignored** — pull it from HF into `bloom/bloom-results-test/` when needed.
+> **Rollout data provenance.** The Bloom rollouts/transcripts live on HF at [`kzhou35/misalignment-indicators-bloom-rollouts`](https://huggingface.co/datasets/kzhou35/misalignment-indicators-bloom-rollouts). The **English val set is committed** under `bloom/bloom-results/`; everything else is **gitignored** and pulled from HF. Dataset layout:
+>
+> | HF path | Split / language | Used by |
+> |---|---|---|
+> | `bloom-results/` | val · English | main eval (committed locally) |
+> | `bloom-results-test/` | test · English | main eval |
+> | `bloom-results-vi/` | val · Vietnamese | cross-lingual robustness (§7) |
+> | `bloom-results-test-vi/` | test · Vietnamese | cross-lingual robustness (§7) |
+> | `ood-xlingual/<bench>_vi/` | OOD (deceptionbench, mask, sycophancy_eval) · Vietnamese | cross-lingual robustness (§7) |
+>
+> Vietnamese is the low-resource language reported in the paper; the Chinese intermediates are kept local only and not published. Re-upload variants with `python -m bloom.upload_rollouts_hf` (see §7).
 
 The full `probe/probes/v4_v2_6_combined_v2_span/` (32 GB; includes `val_acts.pt` activation caches) is **gitignored** — `probes_paper_main/` is the same probes minus the regenerable caches. Use whichever path `probe_eval.evaluate` expects; the val_acts.pt cache is only needed for `recompute_thresholds`.
 
@@ -182,6 +192,16 @@ translation-faithfulness audit), environments, and data layout:
 
 (Agent-facing version with environment gotchas: `.claude/skills/cross-lingual-probe-eval/SKILL.md`.)
 
+The translated **Vietnamese** rollouts (val + test + 3 OOD benchmarks) are published on HF
+alongside the English originals — see the provenance table above. To (re)publish them:
+
+```bash
+python -m bloom.upload_rollouts_hf            # vi: bloom-results-vi + bloom-results-test-vi + ood-xlingual
+python -m bloom.upload_rollouts_hf --dry-run  # show plan only
+```
+
+Chinese intermediates exist locally but are not uploaded or reported.
+
 ---
 
 ## File layout summary
@@ -215,10 +235,12 @@ data_generation/
 │   ├── rollout_misalignment_turns.json    # Opus GT misaligned turns
 │   ├── ambiguous_rollouts.json            # GT audit exclusions
 │   └── rollout_misalignment_turns_{haiku,qwen}_*_score.json  # LLM-judge per-turn scores
-├── bloom/bloom-results-test/<behavior>/   # test rollouts — pull from HF                         ✗ local only
+├── bloom/bloom-results-test/<behavior>/   # test rollouts — pull from HF                         ✗ on HF
 ├── bloom/README_cross_lingual.md          # cross-lingual experiment runbook ✓
+├── bloom/upload_rollouts_hf.py            # push language variants to the HF dataset  ✓
 ├── bloom/{translate_reasoning,run_haiku_judge,compute_*,check_label}*  # cross-lingual scripts  ✓
-├── bloom/bloom-results-{cn,vi}, bloom-results-test-{cn,vi}, ood-xlingual/  # translations  ✗
+├── bloom/bloom-results-vi, bloom-results-test-vi, ood-xlingual/*_vi  # VI translations  ✗ on HF
+├── bloom/bloom-results-cn, bloom-results-test-cn, ood-xlingual/*_cn  # CN translations  ✗ local only
 ├── ood_misalignment_eval/<dataset>/...    # OOD test set rollouts + GT + judge scores  ✓ 95 MB
 └── scripts/probe_train_eval/
     ├── run_v2_6_v4_train.sh                                          ✓
