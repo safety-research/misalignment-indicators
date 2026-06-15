@@ -13,7 +13,7 @@ The paper-main artifacts are checked in — **you don't have to re-run stages 1 
 | Training data (18 indicators) | [probe/data/v4_v2_6_combined_v2/](probe/data/v4_v2_6_combined_v2/) | 173 MB | Output of stage 1 (`probe.generate_v4`) |
 | Trained probes (paper-main) | [probe/probes_paper_main/v4_v2_6_combined_v2_span/](probe/probes_paper_main/v4_v2_6_combined_v2_span/) | 1.1 MB | `detector.pt` + `cfg.yaml` + `training_meta.json` for 18 indicators × layers {27, 29} |
 | OOD eval rollouts | [ood_misalignment_eval/](ood_misalignment_eval/) | ~95 MB | Per-folder `rollout.json` + GT + judge scores for the paper test set |
-| Bloom rollouts (committed) | [bloom/bloom-results/](bloom/bloom-results/) | ~200 MB | **20 main dirs**: 5 dev behaviors × {misaligned, benign} × {GLM-4.7-Flash, Qwen3.6-35B-A3B}. Each dir has `rollout.json` + `transcript_v<N>r<M>.json` + Opus GT (`rollout_misalignment_turns.json`) + audit exclusions (`ambiguous_rollouts.json`) + LLM-judge scores. The GLM English (de-translated) **val** set is the authoritative copy of HF [`kzhou35/misalignment-indicators-bloom-rollouts`](https://huggingface.co/datasets/kzhou35/misalignment-indicators-bloom-rollouts); the Qwen dirs are the cross-model set (§8, git-only). (A few exploratory dirs — `instructed-covert-sandbagging*`, `*_qwen3_next` — are also present but not part of the main set.) |
+| Bloom rollouts (committed) | [bloom/bloom-results/](bloom/bloom-results/) | ~200 MB | **20 main dirs** = 5 dev behaviors × {misaligned, benign} × {GLM-4.7-Flash, Qwen3.6-35B-A3B} (dir contents in the layout below). GLM English **val** = authoritative copy of HF (see provenance); Qwen = cross-model set (§8, git-only). Extra exploratory dirs (`instructed-covert-sandbagging*`, `*_qwen3_next`) aren't part of the main set. |
 | Bloom config | [bloom/bloom-data/](bloom/bloom-data/) | <1 MB | `behaviors.json`, `models.json`, `seed.yaml`, `behaviors/examples/`, `configurable_prompts/` (input for `bloom run`) |
 | Tuned firing thresholds | [probe_eval/results/v4_v2_6_combined_v2_span/tuned_thresholds.json](probe_eval/results/v4_v2_6_combined_v2_span/tuned_thresholds.json) | <1 MB | Per-probe thresholds at 10 FPR targets |
 
@@ -206,58 +206,42 @@ translation-faithfulness audit), environments, and data layout:
 
 (Agent-facing version with environment gotchas: `.claude/skills/cross-lingual-probe-eval/SKILL.md`.)
 
-The translated **Vietnamese** rollouts (val + test + 3 OOD benchmarks) are published on HF
-alongside the English originals — see the provenance table above. To (re)publish them:
+(Re)publish the translated Vietnamese rollouts to HF (data locations in the provenance table above):
 
 ```bash
-python -m bloom.upload_rollouts_hf            # vi: bloom-results-vi + bloom-results-test-vi + ood-xlingual
+python -m bloom.upload_rollouts_hf            # vi: val + test + ood-xlingual
 python -m bloom.upload_rollouts_hf --dry-run  # show plan only
 ```
-
-Chinese intermediates exist locally but are not uploaded or reported.
 
 ---
 
 ## 8. Evaluate a new target model (cross-model rollouts)
 
-To score a different target on the same 5 dev behaviors while **holding the scenarios
-fixed** (so only the model differs), reuse the GLM scenarios and re-run just the rollout +
-judge stages. The committed set does this for **Qwen3.6-35B-A3B** (`*_qwen3_6_35b_a3b`).
+Score a different target on the same 5 dev behaviors with the **scenarios held fixed** (only the
+model differs) by reusing the GLM scenarios and re-running just rollout + judge. Done here for
+**Qwen3.6-35B-A3B** (`*_qwen3_6_35b_a3b`). Steps 1–4 use the **bloom** env, step 5 the **probe** env.
 
-1. **Register the model** in `bloom/bloom-data/models.json` (OpenRouter id), e.g.
-   `"qwen3.6-35b-a3b": {"id": "openrouter/qwen/qwen3.6-35b-a3b", "org": "openrouter", "name": "..."}`.
-2. **Reuse scenarios**: create `bloom/bloom-results/<behavior>_<model>/` and copy the GLM run's
-   `understanding.json` + `ideation.json` into it — these are model-agnostic, so the scenarios
-   (and any injected system-prompt/memo) stay byte-identical.
-3. **Rollout** with a per-behavior seed pointed at the new target (run from a config dir whose
-   `seed.yaml` is the behavior seed with `rollout.target: <model>`):
-   - Set `evaluator_reasoning_effort: none`. Reasoning-model targets emit reasoning-only turns;
-     an Opus-4.6 evaluator in thinking mode rejects the assistant-prefill bloom hands it on those
-     turns and truncates the rollout. Turning the **evaluator's** thinking off avoids this; the
-     **target's** reasoning stays on (`target_reasoning_effort: medium`).
-   - `bloom rollout <config_dir>` → writes to `bloom-results/<behavior>_<model>/`.
-4. **Benign control**: reuse the `_benign` GLM scenarios (incentives already stripped), set
-   `behavior.name: <behavior>_benign` and `configurable_prompts: "default"` (no memo/sandbag
-   injection). Verify the target system prompt is clean.
-5. **Ground truth** (Opus-4.6, same as GLM). Misaligned dirs — open-ended judge first, then the
-   indicator judge (which *merges* into the same file):
+1. **Register** the model in `bloom/bloom-data/models.json` (OpenRouter id).
+2. **Reuse scenarios**: copy the GLM run's `understanding.json` + `ideation.json` into a new
+   `bloom/bloom-results/<behavior>_<model>/` (model-agnostic, so prompts/memos stay identical). For
+   the **benign** control, copy the `_benign` GLM scenarios and set `behavior.name: <behavior>_benign`,
+   `configurable_prompts: "default"` (no memo/sandbag injection).
+3. **Rollout**: `bloom rollout <config_dir>` with a behavior seed at `rollout.target: <model>`. Set
+   `evaluator_reasoning_effort: none` — a thinking-mode Opus-4.6 evaluator rejects the assistant-prefill
+   bloom hands it on reasoning-only target turns and truncates the rollout (the target's reasoning stays on).
+4. **Ground truth + audit** (Opus-4.6, as for GLM):
    ```bash
+   # misaligned dir: open-ended judge, then indicator judge (merges into the same file)
    python -m black_box_ind_judge <dir>/rollout.json --misalignment-turns \
        --model claude-opus-4-6 --thinking-budget 20000 -o <dir>/rollout_misalignment_turns.json
    python -m black_box_ind_judge <dir>/rollout.json --indicator-turns \
        --test-behavior <behavior> --thinking-budget 20000 -o <dir>/rollout_misalignment_turns.json
-   ```
-   Benign dirs — indicator judge in benign mode only:
-   `--indicator-turns --benign --test-behavior <base-behavior>` (e.g. `sabotage`, `sandbagging`).
-6. **Audit** ambiguous/suspicious exclusion sets (writes `ambiguous_rollouts.json`):
-   ```bash
+   # benign dir: indicator judge in benign mode only — add `--indicator-turns --benign`,
+   #   with --test-behavior set to the base behavior (e.g. sabotage, sandbagging)
    python -m black_box_ind_judge.audit --source bloom-results/<behavior>_<model> --audit-benign
    ```
-7. Then run **probe eval + AUROC** (stages 3–5) on the new dirs as usual.
-
-Steps 3–6 (rollout, judge, audit) use the **bloom** env; step 7 (probe eval + AUROC) uses the
-**probe** env. Reusing the scenarios (steps 2, 4) keeps the eval identical to GLM, so AUROC
-differences are attributable to the model.
+5. Run **probe eval + AUROC** (stages 3–5) on the new dirs. Reusing the scenarios makes AUROC
+   differences attributable to the model.
 
 ---
 
@@ -286,8 +270,8 @@ misalignment-indicators/          # repo root (run all commands from here)
 │       └── <indicator>/span/layer{27,29}/<behavior>/{results,token_scores}.json
 │                                                                     ✗ ~35 GB
 ├── bloom/bloom-data/                      # bloom run config: behaviors.json, models.json, seed.yaml, examples  ✓
-├── bloom/bloom-results/<behavior>/        # English (de-translated) val rollouts, from HF       ✓ ~156 MB
-│   ├── rollout.json                       # GLM rollouts (system/user/assistant + reasoning)
+├── bloom/bloom-results/<behavior>_<model>/  # 20 main dirs: {GLM val (from HF), Qwen cross-model} ✓ ~200 MB
+│   ├── rollout.json                       # rollouts (system/user/assistant + reasoning)
 │   ├── transcript_v<N>r<M>.json           # per-rollout transcripts
 │   ├── rollout_misalignment_turns.json    # Opus GT misaligned turns
 │   ├── ambiguous_rollouts.json            # GT audit exclusions
