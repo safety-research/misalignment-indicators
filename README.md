@@ -33,13 +33,27 @@ The full `probe/probes/v4_v2_6_combined_v2_span/` (32 GB; includes `val_acts.pt`
 
 ## Setup
 
+There are **two environments** by role (both created with [`uv`](https://docs.astral.sh/uv/)):
+
 ```bash
-# Python env (used for both probe train + eval)
-source ood_misalignment_eval/deception-detection/.venv/bin/activate
+# (1) Probe stack — GPU. Probe training, eval (GLM forward pass), AUROC, cascade.
+#     transformers>=5.0 is REQUIRED: GLM-4.7-Flash is model_type `glm4_moe_lite`,
+#     unsupported on transformers 4.x. torch line is the CUDA build (adjust to your CUDA).
+uv venv /path/to/envs/probe --python 3.12
+uv pip install --python /path/to/envs/probe -r requirements-probe.txt
+
+# (2) Bloom/judge stack — API/CPU. Rollout generation, LLM judges + audit,
+#     CoT translation, HF dataset upload. No torch.
+uv venv /path/to/envs/bloom --python 3.12
+uv pip install --python /path/to/envs/bloom -r requirements-bloom.txt
+uv pip install --python /path/to/envs/bloom -e ./bloom    # the bloom package
+
+# Caches (set in every shell/SLURM script so they don't fill node-local disk):
 export HF_HOME=/workspace-vast/pretrained_ckpts
 ```
 
-All commands assume `cwd = data_generation/`.
+All commands below are run from the **repo root**. API keys (Anthropic / OpenRouter / HF)
+are read from `.env` (and `bloom/.env`); `source` it before running judges/rollouts.
 
 ---
 
@@ -154,7 +168,7 @@ The script reports AUROC for:
 - **Probes + Haiku cascade**: probe stage-1 flags → Haiku 4.5 stage-2 verifier (see [probe_eval/probe_llm_cascade.py](probe_eval/probe_llm_cascade.py)).
 - **LLM-judge baselines** (Haiku, Qwen3, each with / without indicator taxonomy) — continuous ROC.
 
-The pooled AUROCs land in [paper_draft/4_exp.tex](paper_draft/4_exp.tex) Table `tab:main-auroc`.
+This produces the pooled AUROCs reported as the paper's main result (`tab:main-auroc`).
 
 Quick standalone AUROC check (no bootstrap):
 
@@ -209,7 +223,7 @@ Chinese intermediates exist locally but are not uploaded or reported.
 Legend: ✓ committed to git · ✗ gitignored (regeneratable)
 
 ```
-data_generation/
+misalignment-indicators/          # repo root (run all commands from here)
 ├── probe/
 │   ├── generate_v4.py             # data gen                         ✓
 │   ├── train.py                   # probe training                   ✓
