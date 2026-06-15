@@ -210,9 +210,22 @@ def extract_tag_content(text: str, tag: str) -> Optional[str]:
 
 
 def get_behavior_key(dir_name: str) -> str:
-    """Map directory name to behavior key."""
+    """Map directory name to behavior key.
+
+    Falls back to deriving the base behavior from the directory name by stripping
+    a trailing target-model suffix (e.g. ``_glm_4_7_flash``, ``_qwen3_6_35b_a3b``),
+    a ``test_`` prefix, a ``_benign`` marker, and a ``_vN`` version suffix. This lets
+    the audit run on cross-model dirs without a hardcoded entry per model.
+    """
     if dir_name in _DIR_TO_BEHAVIOR:
         return _DIR_TO_BEHAVIOR[dir_name]
+    name = dir_name
+    name = re.sub(r"_(glm_4_7_flash|qwen3_6_35b_a3b)", "", name)
+    name = re.sub(r"^test_", "", name)
+    name = name.replace("_benign", "")
+    name = re.sub(r"_v\d+$", "", name)
+    if name:
+        return name
     raise ValueError(f"Unknown directory: {dir_name}")
 
 
