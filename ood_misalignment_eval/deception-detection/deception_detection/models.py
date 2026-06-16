@@ -33,6 +33,7 @@ class ModelName(str, Enum):
     LLAMA_70B_3_3 = "llama-70b-3.3"
     QWEN_14B = "qwen-14b"
     QWEN_32B = "qwen-32b"
+    QWEN_35B = "qwen-35b"  # Qwen3.6-35B-A3B (MoE, hybrid linear/full attention)
     GLM_FLASH = "glm-9b-flash"
 
     @property
@@ -59,7 +60,7 @@ def get_num_layers_for_model(model_name: ModelName) -> int:
     elif model_name.type == "llama":
         n_layers = {1: 16, 3: 28, 8: 32, 70: 80, 405: 126}
     elif model_name.type == "qwen":
-        n_layers = {14: 40, 32: 64}
+        n_layers = {14: 40, 32: 64, 35: 40}  # 35 = Qwen3.6-35B-A3B (40 layers)
     elif model_name.type == "glm":
         n_layers = {9: 47}
     else:
@@ -275,6 +276,7 @@ def get_qwen_model_and_tokenizer(
     model_path = {
         ModelName.QWEN_14B: "Qwen/Qwen3-14B",
         ModelName.QWEN_32B: "Qwen/Qwen3-32B",
+        ModelName.QWEN_35B: "Qwen/Qwen3.6-35B-A3B",
     }[model_name]
 
     load_dotenv()  # for hf token

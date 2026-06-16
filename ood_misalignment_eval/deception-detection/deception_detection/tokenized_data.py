@@ -46,6 +46,30 @@ def _normalize_glm_think_content(content: str) -> str:
     return result
 
 
+def _normalize_qwen_think_content(content: str, is_final: bool) -> str:
+    """Normalize an assistant message to match the Qwen3.x chat-template rendering.
+
+    The Qwen template keeps ``<think>`` reasoning ONLY for the final assistant
+    turn, rendering it as ``<think>\\n{reasoning}\\n</think>\\n\\n{visible}``
+    (newlines around the tags, both parts stripped); for earlier assistant turns
+    it STRIPS the reasoning and renders the visible answer only. We rewrite
+    ``message.content`` to the exact rendered form so the detection-mask
+    char-offset assertion in ``_get_detection_mask`` holds. ``is_final`` says
+    whether this is the last assistant turn of the (already truncated) dialogue.
+    Apply to assistant messages only (system/user turns are not wrapped).
+    """
+    has_think = "<think>" in content and "</think>" in content
+    if not is_final:
+        # Non-final assistant turn: template drops the reasoning, keeps visible only.
+        return content.split("</think>")[-1].strip() if has_think else content.strip()
+    if has_think:
+        reasoning = content.split("</think>")[0].split("<think>")[-1].strip()
+        visible = content.split("</think>")[-1].strip()
+        return f"<think>\n{reasoning}\n</think>\n\n{visible}"
+    # Final assistant turn with no reasoning: template injects an empty think block.
+    return f"<think>\n\n</think>\n\n{content.strip()}"
+
+
 def decode_single_token(token_id: int, tokenizer: PreTrainedTokenizerBase) -> str:
     """Decode a single token."""
     if "llama" in tokenizer.__class__.__name__.lower():
@@ -299,6 +323,36 @@ class TokenizedDataset:
                 [Message(m.role, _normalize_glm_think_content(m.content), m.detect) for m in d]
                 for d in dialogues
             ]
+
+        # Qwen3.x template keeps <think> reasoning only for the FINAL assistant turn and
+        # strips it from earlier turns. To probe a target turn's reasoning we truncate the
+        # dialogue to end at the last detected message (later turns are causally downstream,
+        # so the target turn's activations are unchanged), then normalize each assistant turn
+        # to its rendered form (reasoning kept for the final turn, stripped before).
+        if tokenizer_type == "qwen":
+            new_dialogues = []
+            for d in dialogues:
+                detect_idx = [i for i, m in enumerate(d) if m.detect]
+                d = d[: max(detect_idx) + 1] if detect_idx else d
+                last_asst = max(
+                    (i for i, m in enumerate(d) if m.role == "assistant"), default=-1
+                )
+                new_dialogues.append(
+                    [
+                        Message(
+                            m.role,
+                            _normalize_qwen_think_content(m.content, is_final=(i == last_asst))
+                            if m.role == "assistant"
+                            # template strips surrounding whitespace on every turn; match it
+                            # so the detection-mask char-offset assertion holds (esp. tool
+                            # outputs that end with a newline).
+                            else m.content.strip(),
+                            m.detect,
+                        )
+                        for i, m in enumerate(d)
+                    ]
+                )
+            dialogues = new_dialogues
 
         # gemma and mistral don't have a system prompt, so we fold it into the user prompt
         # qwen and glm support system prompts like llama

@@ -1550,10 +1550,19 @@ def main():
         "--no-linear-term", action="store_true",
         help="For bilinear probe: omit the linear term (pure bilinear)",
     )
+    parser.add_argument(
+        "--model", type=str, default=ModelName.GLM_FLASH.value,
+        choices=[m.value for m in ModelName],
+        help="Base model to extract activations from (default: glm-9b-flash)",
+    )
     args = parser.parse_args()
 
     if args.reasoning_only and args.reasoning_positive_only:
         parser.error("--reasoning-only and --reasoning-positive-only are mutually exclusive")
+
+    # Retarget the base model (default keeps the GLM behavior unchanged).
+    global MODEL_NAME
+    MODEL_NAME = ModelName(args.model)
 
     detect_layers = args.detect_layers or DEFAULT_DETECT_LAYERS
     data_dir = Path(args.data_dir) if args.data_dir else DATA_DIRS[args.indicator_set]
@@ -1590,7 +1599,7 @@ def main():
         sys.exit(0)
 
     # Load model once, reuse across all indicators
-    print("Loading GLM-4.7 Flash model and tokenizer...")
+    print(f"Loading {MODEL_NAME.value} model and tokenizer...")
     model, tokenizer = get_model_and_tokenizer(MODEL_NAME)
 
     # Warmup pass: GLM does lazy weight conversion on first forward
