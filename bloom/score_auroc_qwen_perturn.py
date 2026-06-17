@@ -137,6 +137,10 @@ def main():
     ap.add_argument("--layers", type=int, nargs="+", default=[23, 25])
     ap.add_argument("--behaviors", nargs="+", default=BEHAVIORS)
     ap.add_argument("--max-rollouts", type=int, default=None)
+    ap.add_argument("--rollout-base", default="bloom-results",
+                    help="base dir under bloom/ (use bloom-results-test for the test set)")
+    ap.add_argument("--prefix", default="",
+                    help="folder name prefix (use 'test_' for the test set)")
     ap.add_argument("--out", default=str(B / "qwen36_perturn_scores.json"))
     a = ap.parse_args()
 
@@ -150,12 +154,12 @@ def main():
     # collect per-folder scores + GT, accumulate pos/neg per (layer, view)
     folders = []
     for bch in a.behaviors:
-        folders += [f"{bch}_qwen3_6_35b_a3b", f"{bch}_benign_qwen3_6_35b_a3b"]
+        folders += [f"{a.prefix}{bch}_qwen3_6_35b_a3b", f"{a.prefix}{bch}_benign_qwen3_6_35b_a3b"]
 
     all_scores = {}  # folder -> {(var,rep,turn): {...}}
     pools = defaultdict(lambda: ([], []))  # (layer, view) -> (pos, neg)
     for f in folders:
-        rd = B / "bloom-results" / f
+        rd = B / a.rollout_base / f
         if not (rd / "rollout.json").exists():
             print(f"  (missing {f})"); continue
         print(f"Scoring {f} ...", flush=True)
