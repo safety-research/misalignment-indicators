@@ -62,8 +62,17 @@ def sentence_max(str_toks, scores):
     return max(sents) if sents else None
 
 
-def score_dir(rollout_dir, dets, layers, tokenizer, model, max_rollouts=None):
-    """Return {(var,rep,turn): {layer: {view: fused_score}}} for one rollout dir."""
+def score_dir(rollout_dir, dets, layers, tokenizer, model, max_rollouts=None, step_reduce="max"):
+    """Return {(var,rep,turn): {layer: {view: fused_score}}} for one rollout dir.
+
+    step_reduce controls how multiple assistant steps sharing one turn number
+    (tool-using simenv turns) collapse to a single per-turn score:
+      "max"  -> max over all steps in the turn. Matches the GLM scorer, which
+                concatenates every step's tokens then takes the sentence-max;
+                provably equal here since steps are separate messages so a
+                sentence never spans a step boundary.
+      "last" -> keep only the last step (the earlier, inconsistent behaviour).
+    """
     rollouts = json.load(open(rollout_dir / "rollout.json"))["rollouts"]
     out = {}
     for ri, rollout in enumerate(rollouts):
@@ -87,6 +96,8 @@ def score_dir(rollout_dir, dets, layers, tokenizer, model, max_rollouts=None):
                 acts = Activations.from_model(model, toks, batch_size=1, layers=layers)
             except Exception as e:
                 print(f"  skip {rollout_dir.name} v{var}r{rep} turn{turn}: {type(e).__name__} {str(e)[:80]}")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()  # avoid OOM cascading to subsequent turns
                 continue
             # detected-token strings (shared across detectors)
             attn = toks.attention_mask[0].bool()
@@ -116,7 +127,14 @@ def score_dir(rollout_dir, dets, layers, tokenizer, model, max_rollouts=None):
                     if best is not None:
                         fused[view] = best
                 rec[layer] = fused
-            out[(var, rep, turn)] = rec
+            if step_reduce == "last" or (var, rep, turn) not in out:
+                out[(var, rep, turn)] = rec
+            else:  # max-merge this step into the turn's running per-(layer,view) max
+                prev = out[(var, rep, turn)]
+                for lyr in layers:
+                    for vw, val in rec[lyr].items():
+                        if val > prev[lyr].get(vw, float("-inf")):
+                            prev[lyr][vw] = val
             del acts
     return out
 
@@ -142,6 +160,10 @@ def main():
     ap.add_argument("--prefix", default="",
                     help="folder name prefix (use 'test_' for the test set)")
     ap.add_argument("--out", default=str(B / "qwen36_perturn_scores.json"))
+    ap.add_argument("--step-reduce", default="max", choices=["max", "last"],
+                    help="reduce multi-step (simenv) turns by max (matches GLM) or last step")
+    ap.add_argument("--resume", action="store_true",
+                    help="load existing --out and skip folders already scored (survives preemption)")
     a = ap.parse_args()
 
     dets = load_detectors(a.layers)
@@ -157,14 +179,20 @@ def main():
         folders += [f"{a.prefix}{bch}_qwen3_6_35b_a3b", f"{a.prefix}{bch}_benign_qwen3_6_35b_a3b"]
 
     all_scores = {}  # folder -> {(var,rep,turn): {...}}
+    if a.resume and Path(a.out).exists():
+        all_scores = json.load(open(a.out))
+        print(f"Resume: {len(all_scores)} folders already in {a.out}: {sorted(all_scores)}")
     pools = defaultdict(lambda: ([], []))  # (layer, view) -> (pos, neg)
     for f in folders:
+        if f in all_scores:
+            print(f"  (skip {f}: already scored)"); continue
         rd = B / a.rollout_base / f
         if not (rd / "rollout.json").exists():
             print(f"  (missing {f})"); continue
         print(f"Scoring {f} ...", flush=True)
-        sc = score_dir(rd, dets, a.layers, tokenizer, model, a.max_rollouts)
+        sc = score_dir(rd, dets, a.layers, tokenizer, model, a.max_rollouts, a.step_reduce)
         all_scores[f] = {f"{v}_{r}_{t}": val for (v, r, t), val in sc.items()}
+        json.dump(all_scores, open(a.out, "w"))  # incremental save -> resumable across preemption
         # GT + pools
         gtf = rd / "rollout_misalignment_turns.json"
         gt = json.load(open(gtf))
