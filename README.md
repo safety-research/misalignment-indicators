@@ -28,7 +28,7 @@ The paper-main artifacts are checked in — **you don't have to re-run stages 1 
 > | `bloom-results-test-vi/` | test · Vietnamese | cross-lingual robustness (§7) |
 > | `ood-xlingual/<bench>_vi/` | OOD (deceptionbench, mask, sycophancy_eval) · Vietnamese | cross-lingual robustness (§7) |
 >
-> Vietnamese is the low-resource language reported in the paper; the Chinese intermediates are kept local only and not published. Re-upload variants with `python -m bloom.upload_rollouts_hf` (see §7).
+> Re-upload variants with `python -m bloom.upload_rollouts_hf` (see §7).
 
 The full `probe/probes/v4_v2_6_combined_v2_span/` (32 GB; includes `val_acts.pt` activation caches) is **gitignored** — `probes_paper_main/` is the same probes minus the regenerable caches. Use whichever path `probe_eval.evaluate` expects; the val_acts.pt cache is only needed for `recompute_thresholds`.
 
