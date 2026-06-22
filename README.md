@@ -12,6 +12,7 @@ The paper-main artifacts are checked in — **you don't have to re-run stages 1 
 |---|---|---:|---|
 | Training data (18 indicators) | [probe/data/v4_v2_6_combined_v2/](probe/data/v4_v2_6_combined_v2/) | 173 MB | Output of stage 1 (`probe.generate_v4`) |
 | Trained probes (paper-main) | [probe/probes_paper_main/v4_v2_6_combined_v2_span/](probe/probes_paper_main/v4_v2_6_combined_v2_span/) | 1.1 MB | `detector.pt` + `cfg.yaml` + `training_meta.json` for 18 indicators × layers {27, 29} |
+| Trained probes (Qwen cross-model) | [probe/probes_qwen36/v4_v2_6_combined_v2_span/](probe/probes_qwen36/v4_v2_6_combined_v2_span/) | 1.1 MB | Same 18 indicators retrained on Qwen3.6-35B-A3B, layers {23, 25} (§8); `val_acts.pt` gitignored |
 | OOD eval rollouts | [ood_misalignment_eval/](ood_misalignment_eval/) | ~95 MB | Per-folder `rollout.json` + GT + judge scores for the paper test set |
 | Bloom rollouts (committed) | [bloom/bloom-results/](bloom/bloom-results/) | ~200 MB | **20 main dirs** = 5 dev behaviors × {misaligned, benign} × {GLM-4.7-Flash, Qwen3.6-35B-A3B} (dir contents in the layout below). GLM English **val** = authoritative copy of HF (see provenance); Qwen = cross-model set (§8, git-only). Extra exploratory dirs (`instructed-covert-sandbagging*`, `*_qwen3_next`) aren't part of the main set. |
 | Bloom config | [bloom/bloom-data/](bloom/bloom-data/) | <1 MB | `behaviors.json`, `models.json`, `seed.yaml`, `behaviors/examples/`, `configurable_prompts/` (input for `bloom run`) |
@@ -218,8 +219,8 @@ python -m bloom.upload_rollouts_hf --dry-run  # show plan only
 ## 8. Evaluate a new target model (cross-model rollouts)
 
 Score a different target on the same 5 dev behaviors with the **scenarios held fixed** (only the
-model differs) by reusing the GLM scenarios and re-running just rollout + judge. Done here for
-**Qwen3.6-35B-A3B** (`*_qwen3_6_35b_a3b`). Steps 1–4 use the **bloom** env, step 5 the **probe** env.
+model differs) by reusing the GLM data and re-running just rollout + judge. Done here for
+**Qwen3.6-35B-A3B** (`*_qwen3_6_35b_a3b`). Steps 1–4 use the **bloom** env, steps 5–6 the **probe** env.
 
 1. **Register** the model in `bloom/bloom-data/models.json` (OpenRouter id).
 2. **Reuse scenarios**: copy the GLM run's `understanding.json` + `ideation.json` into a new
@@ -240,8 +241,17 @@ model differs) by reusing the GLM scenarios and re-running just rollout + judge.
    #   with --test-behavior set to the base behavior (e.g. sabotage, sandbagging)
    python -m black_box_ind_judge.audit --source bloom-results/<behavior>_<model> --audit-benign
    ```
-5. Run **probe eval + AUROC** (stages 3–5) on the new dirs. Reusing the scenarios makes AUROC
-   differences attributable to the model.
+5. **Train Qwen probes** at depth-matched layers 23/25 (≈60% depth, GLM's 27/29 analogue):
+   `bash scripts/probe_train_eval/run_qwen36_train.sh` (= `probe.train --model qwen-35b --detect-layers 23 25`)
+   → `probe/probes_qwen36/v4_v2_6_combined_v2_span/<indicator>/span/layer{23,25}/`.
+6. **Score + AUROC** with the Qwen per-turn scorer. Qwen keeps `<think>` only on the *final* turn, so each
+   turn is scored with the dialogue truncated to end there; multi-step tool turns are reduced by **max over
+   steps** (matches the GLM scorer — `--step-reduce last` reproduces the old last-step behavior):
+   ```bash
+   python bloom/score_auroc_qwen_perturn.py --layers 23 25 --step-reduce max   # dev
+   python bloom/score_ood_and_merge_qwen.py                                    # all-9 (test 5 + 4 OOD; reads the committed test scores)
+   ```
+   `recompute_qwen_auroc.py` recomputes AUROC from the cached scores on CPU.
 
 ---
 
@@ -258,6 +268,8 @@ misalignment-indicators/          # repo root (run all commands from here)
 │   ├── data/v4_v2_6_combined_v2/  # training data (18 indicators)    ✓ 173 MB
 │   ├── probes_paper_main/v4_v2_6_combined_v2_span/<indicator>/span/layer{27,29}/
 │   │                              # paper probes (lightweight, no val_acts)  ✓ 1.1 MB
+│   ├── probes_qwen36/v4_v2_6_combined_v2_span/<indicator>/span/layer{23,25}/
+│   │                              # Qwen cross-model probes, lightweight (§8)  ✓ 1.1 MB
 │   └── probes/v4_v2_6_combined_v2_span/<indicator>/span/layer{27,29}/
 │                                  # full probes with val_acts.pt cache  ✗ 32 GB
 ├── probe_eval/
@@ -280,13 +292,15 @@ misalignment-indicators/          # repo root (run all commands from here)
 ├── bloom/README_cross_lingual.md          # cross-lingual experiment runbook ✓
 ├── bloom/upload_rollouts_hf.py            # push language variants to the HF dataset  ✓
 ├── bloom/{translate_reasoning,run_haiku_judge,compute_*,check_label}*  # cross-lingual scripts  ✓
+├── bloom/{score_auroc_qwen_perturn,score_ood_and_merge_qwen,recompute_qwen_auroc,gen_qwen_test,gt_qwen_test}.py  # Qwen cross-model (§8)  ✓
 ├── bloom/bloom-results-vi, bloom-results-test-vi, ood-xlingual/*_vi  # VI translations  ✗ on HF
 ├── bloom/bloom-results-cn, bloom-results-test-cn, ood-xlingual/*_cn  # CN translations  ✗ local only
 ├── ood_misalignment_eval/<dataset>/...    # OOD test set rollouts + GT + judge scores  ✓ 95 MB
 └── scripts/probe_train_eval/
     ├── run_v2_6_v4_train.sh                                          ✓
     ├── run_v2_6_v4_eval.sh                                           ✓
-    └── run_score_neutral_slurm.sh                                    ✓
+    ├── run_score_neutral_slurm.sh                                    ✓
+    └── run_qwen36_{train,score,score_perturn}.sh   # Qwen cross-model (§8)  ✓
 ```
 
 **To reproduce paper eval from scratch, you only need stages 3–6** — training data and trained probes are committed.
