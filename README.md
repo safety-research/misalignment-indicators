@@ -30,7 +30,8 @@ The paper-main artifacts are checked in — **you don't have to re-run stages 1 
 >
 > Re-upload variants with `python -m bloom.upload_rollouts_hf` (see §7).
 
-The full `probe/probes/v4_v2_6_combined_v2_span/` (32 GB; includes `val_acts.pt` activation caches) is **gitignored** — `probes_paper_main/` is the same probes minus the regenerable caches. Use whichever path `probe_eval.evaluate` expects; the val_acts.pt cache is only needed for `recompute_thresholds`.
+The committed `probes_paper_main/` is all you need to reproduce the eval. The full `probe/probes/v4_v2_6_combined_v2_span/` (32 GB, includes `val_acts.pt` activation caches) is **gitignored** and only needed if you retrain or run `recompute_thresholds`.
+
 
 ## Setup
 
