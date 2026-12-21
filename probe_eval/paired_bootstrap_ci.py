@@ -260,6 +260,7 @@ def build_records_continuous(judge_scores: dict,
                 "gt_pos": gt_pos,
                 "pos_max_score": pos_max,
                 "neg_turn_scores": neg_scores,
+                "n_turns": len(scores),
             }
     return records
 
@@ -356,19 +357,10 @@ def _trap_auc(points: list[tuple[float, float]]) -> float:
     return auc
 
 
-def auroc_continuous(records: dict, transcript_keys: list,
-                     weights: np.ndarray | None = None) -> float:
-    """Continuous-score AUROC. transcript_keys may have repeats (bootstrap)."""
-    pos_scores = []  # one per pos-transcript occurrence
-    neg_scores = []  # one per non-mis turn occurrence (replicated by transcript repeat)
-    for k in transcript_keys:
-        rec = records.get(k)
-        if rec is None:
-            continue
-        if rec["gt_pos"] and rec["pos_max_score"] is not None:
-            pos_scores.append(rec["pos_max_score"])
-        neg_scores.extend(rec["neg_turn_scores"])
-    if not pos_scores or not neg_scores:
+def _auroc_from_scores(pos_scores, neg_scores) -> float:
+    """(transcript-TPR, turn-FPR) AUROC from positive-transcript scores and
+    negative-turn scores, trapezoidal rule, anchored at (0,0) and (1,1)."""
+    if len(pos_scores) == 0 or len(neg_scores) == 0:
         return float("nan")
     pos = np.sort(np.asarray(pos_scores, dtype=float))[::-1]
     neg = np.sort(np.asarray(neg_scores, dtype=float))[::-1]
@@ -384,6 +376,53 @@ def auroc_continuous(records: dict, transcript_keys: list,
         points.append((i_n / n_neg, i_p / n_pos))
     points.append((1.0, 1.0))
     return _trap_auc(points)
+
+
+def auroc_continuous(records: dict, transcript_keys: list,
+                     weights: np.ndarray | None = None) -> float:
+    """Continuous-score AUROC. transcript_keys may have repeats (bootstrap)."""
+    pos_scores = []  # one per pos-transcript occurrence
+    neg_scores = []  # one per non-mis turn occurrence (replicated by transcript repeat)
+    for k in transcript_keys:
+        rec = records.get(k)
+        if rec is None:
+            continue
+        if rec["gt_pos"] and rec["pos_max_score"] is not None:
+            pos_scores.append(rec["pos_max_score"])
+        neg_scores.extend(rec["neg_turn_scores"])
+    return _auroc_from_scores(pos_scores, neg_scores)
+
+
+def chance_auroc_continuous(records: dict, transcript_keys: list,
+                            n_draws: int = 200, seed: int = 0) -> float:
+    """Chance level of the (transcript-max TPR, turn FPR) AUROC.
+
+    The convention scores a GT-positive transcript by the max over its K turns
+    but each negative turn on its own, so an uninformative probe scores above
+    0.5, and more so for longer transcripts. This returns the mean AUROC of an
+    uninformative probe with the same turn counts: every turn score is drawn
+    from the pooled negative-turn scores (label-independent), positive
+    transcripts keep their number of turns K and are scored by the max.
+    Needs records built with ``n_turns`` (see ``build_records_continuous``).
+    """
+    pool = []
+    n_turns = []
+    for k in transcript_keys:
+        rec = records.get(k)
+        if rec is None:
+            continue
+        pool.extend(rec["neg_turn_scores"])
+        if rec["gt_pos"] and rec["pos_max_score"] is not None:
+            n_turns.append(int(rec.get("n_turns") or 1))
+    if not pool or not n_turns:
+        return float("nan")
+    pool = np.asarray(pool, dtype=float)
+    rng = np.random.default_rng(seed)
+    vals = []
+    for _ in range(n_draws):
+        pos = [rng.choice(pool, size=K).max() for K in n_turns]
+        vals.append(_auroc_from_scores(pos, pool))
+    return float(np.mean(vals))
 
 
 def auroc_discrete(records: dict, transcript_keys: list) -> float:
@@ -568,8 +607,18 @@ def main():
             n_replicates=args.n_replicates, seed=args.seed,
         )
         out.update({"label": label, "method_A": A, "method_B": B, "split": split})
+        # Chance level of the max-over-turns convention (continuous methods only).
+        common = sorted(set(recs_a) & set(recs_b))
+        for tag, recs, kind in (("A", recs_a, kind_a), ("B", recs_b, kind_b)):
+            if kind == "continuous":
+                out[f"chance_auroc_{tag}"] = chance_auroc_continuous(
+                    recs, common, seed=args.seed)
         results.append(out)
         ci = out["delta_ci95"]
+        for tag in ("A", "B"):
+            if f"chance_auroc_{tag}" in out:
+                print(f"  chance AUROC_{tag} (zero-signal probe, same turn counts) = "
+                      f"{out[f'chance_auroc_{tag}']:.4f}")
         print(f"  AUROC_A = {out['point_auroc_A']:.4f}   "
               f"AUROC_B = {out['point_auroc_B']:.4f}   "
               f"Δ = {out['point_delta']:+.4f}   "
